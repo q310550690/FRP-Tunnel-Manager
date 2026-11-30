@@ -166,3 +166,14 @@ jobs:
             artifacts/**/*.dmg
             artifacts/**/*.deb
             artifacts/**/*.AppImage
+
+      # 客户端优先读 latest.json（release 资产，不计 GitHub API 配额），读不到才回退 REST API
+      - name: Publish latest.json manifest
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          node scripts/latest-json.mjs artifacts "${GITHUB_REF_NAME}" "${GITHUB_REPOSITORY}" > latest.json
+          cat latest.json
+          gh release upload "${GITHUB_REF_NAME}" latest.json --clobber

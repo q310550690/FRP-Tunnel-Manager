@@ -58,4 +58,5 @@ pnpm tauri build
 - Windows 安装服务与 RDP 组策略需要管理员权限；macOS LaunchAgent 与 Linux systemd 用户单元是用户级服务，不需要。
 - 概览页「连接质量」默认是到服务器的 TCP 延迟曲线；frpc 本身不提供流量接口，填了 frps 面板地址才会显示真实流量。
 - 导入项目不会改写外部 `frpc.toml`：删除时只从列表移除，点「使用系统 frp 版本」收编后才归本程序管理。
+- 检查更新优先读 release 里的 `latest.json`（不占 GitHub API 配额），没有该文件时才回退到 GitHub REST API。
 - 许可证：[AGPL-3.0](LICENSE)。

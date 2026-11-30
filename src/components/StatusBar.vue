@@ -120,7 +120,48 @@ function isNewer(latest: string, current: string): boolean {
   return false;
 }
 
+/** latest.json 清单：紧跟 latest release 的资产，不占 GitHub REST API 配额；旧版本没有该文件时返回 null */
+async function fetchManifest(): Promise<ReleaseInfo | null> {
+  const url = `https://github.com/${REPO}/releases/latest/download/latest.json`;
+  try {
+    const proxy = store.network.useProxy ? store.network.proxyUrl : null;
+    let raw: string;
+    if (inTauri()) {
+      raw = await invoke<string>("http_get_text", { url, proxy });
+    } else {
+      const res = await fetch(url, { redirect: "follow" });
+      if (!res.ok) return null;
+      raw = await res.text();
+    }
+    const m = JSON.parse(raw) as {
+      version?: string;
+      url?: string;
+      name?: string;
+      publishedAt?: string;
+      assets?: Array<{ name?: string; url?: string; size?: number }>;
+    };
+    const version = String(m.version ?? "").replace(/^v/i, "");
+    const assets: ReleaseAsset[] = (m.assets ?? []).flatMap((a) =>
+      a.name && a.url ? [{ name: a.name, url: a.url, size: Number(a.size) || 0 }] : []
+    );
+    if (!version || assets.length === 0) return null;
+    return {
+      version,
+      url: m.url || `${REPO_URL}/releases/tag/v${version}`,
+      name: m.name ?? "",
+      publishedAt: m.publishedAt ?? "",
+      assets,
+    };
+  } catch {
+    // 没发过 latest.json（0.4.0 及更早）或网络异常时回退到 REST API
+    return null;
+  }
+}
+
 async function fetchLatest(): Promise<ReleaseInfo> {
+  const fromManifest = await fetchManifest();
+  if (fromManifest) return fromManifest;
+
   const proxy = store.network.useProxy ? store.network.proxyUrl : null;
   let raw: string;
   if (inTauri()) {

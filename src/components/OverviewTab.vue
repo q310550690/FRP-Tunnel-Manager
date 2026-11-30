@@ -1,7 +1,10 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, ref } from "vue";
+import { ElMessage } from "element-plus";
 import { useAppStore } from "@/stores/app";
+import type { DiagnosisReport } from "@/types";
 import { effectiveServer } from "@/utils/toml";
+import { formatBytes, formatMs, formatRate } from "@/utils/format";
 import { t as translate } from "@/i18n";
 import AppIcon from "./AppIcon.vue";
 import LedDot from "./LedDot.vue";
@@ -45,13 +48,20 @@ const serviceId = computed(() => {
   return prefix ? `${prefix}${p.value.id}` : p.value.serviceName;
 });
 
-/** 底部托管提示：服务类型与自启动方式都来自平台信息 */
-const hostedHint = computed(() =>
-  translate("隧道由本机 {kind} 托管，{autostart}；异常退出会按 3 秒间隔重试。", {
-    kind: translate(store.platformInfo.serviceKind),
-    autostart: translate(store.platformInfo.autostart),
-  }),
-);
+/** 底部提示：托管与手动两种模式的行为完全不同 */
+const bottomHint = computed(() => {
+  if (!p.value) return "";
+  if (p.value.serviceInstalled) {
+    return translate("隧道由本机 {kind} 托管，{autostart}；异常退出会按 3 秒间隔重试。", {
+      kind: translate(store.platformInfo.serviceKind),
+      autostart: translate(store.platformInfo.autostart),
+    });
+  }
+  return translate("手动模式：由本程序拉起 frpc 进程，退出程序或点「停止」时隧道会断开。");
+});
+
+/** 最近一次真实错误（不是写死的文案） */
+const errorText = computed(() => (p.value ? store.projectErrors[p.value.id] : undefined));
 
 /** 真实事件：取当前项目最近 5 条 frpc 日志 */
 const events = computed(() => {
@@ -65,11 +75,73 @@ const events = computed(() => {
       return { t: "", text: raw };
     });
 });
+
+/** 连接质量：frpc 没有流量指标，默认显示真实 TCP 往返延迟；填了 frps 面板才有流量 */
+const tr = computed(() => (p.value ? store.traffic[p.value.id] : undefined));
+const panelMode = computed(() => tr.value?.source === "panel");
+const series = computed<number[]>(() => {
+  const s = tr.value?.samples ?? [];
+  return s.map((x) => (panelMode.value ? (x.inRate + x.outRate) / 2 : x.rtt));
+});
+const spark = computed(() => {
+  const vals = series.value.slice(-48);
+  if (vals.length < 2) return "";
+  const max = Math.max(...vals, 1);
+  const w = 100;
+  const h = 34;
+  return vals
+    .map((v, i) => {
+      const x = (i / (vals.length - 1)) * w;
+      const y = h - (v / max) * (h - 4) - 2;
+      return `${x.toFixed(2)},${y.toFixed(2)}`;
+    })
+    .join(" ");
+});
+
+const rttText = computed(() => {
+  const v = tr.value?.rtt ?? 0;
+  return v > 0 ? formatMs(v) : "—";
+});
+
+// ───────────────────────── 一键诊断 ─────────────────────────
+const diagOpen = ref(false);
+const diagBusy = ref(false);
+const report = ref<DiagnosisReport | null>(null);
+
+const STEP_NAMES: Record<string, string> = {
+  config: "配置语法",
+  dns: "服务器解析",
+  server: "服务器端口",
+  tls: "TLS 握手",
+  token: "Token 鉴权",
+  local: "本地服务端口",
+  conflict: "端口 / 名称冲突",
+  tunnel: "隧道连接",
+};
+
+async function runDiag() {
+  const proj = p.value;
+  if (!proj) return;
+  diagOpen.value = true;
+  diagBusy.value = true;
+  report.value = null;
+  try {
+    report.value = await store.diagnose(proj.id);
+  } catch (e) {
+    ElMessage.error({ message: String(e), duration: 6000, showClose: true });
+  } finally {
+    diagBusy.value = false;
+  }
+}
 </script>
 
 <template>
   <div v-if="p" class="panel">
     <Teleport to="#ov-actions" defer>
+      <button class="btn sm" :title="$t('检查配置、服务器、端口与隧道')" @click="runDiag">
+        <AppIcon name="activity" :size="12" />
+        {{ $t("诊断") }}
+      </button>
       <button class="btn sm accent" :title="$t('复制连接地址')" @click="copy">
         <AppIcon name="copy" :size="12" />
         {{ $t("复制连接") }}
@@ -113,20 +185,38 @@ const events = computed(() => {
 
     <div class="section">
       <div class="section-head">
-        <span class="label">{{ $t("流量") }}</span>
-        <span class="hint mono">{{ $t("未接入 frp 指标") }}</span>
+        <span class="label">{{ $t("连接质量") }}</span>
+        <span class="hint mono">{{ panelMode ? $t("来自 frps 面板") : $t("服务器往返延迟") }}</span>
+      </div>
+      <div class="spark-wrap">
+        <svg class="spark" viewBox="0 0 100 34" preserveAspectRatio="none">
+          <line x1="0" y1="17" x2="100" y2="17" class="spark-mid" />
+          <polyline v-if="spark" :points="spark" class="spark-line" />
+        </svg>
+        <span v-if="!spark" class="spark-empty">{{ $t("启动后开始采样") }}</span>
       </div>
       <div class="t-row">
-        <AppIcon name="down" :size="12" />
-        <span class="t-name">{{ $t("下行") }}</span>
-        <span class="t-bar"><i style="width: 0" /></span>
-        <b class="mono t-val">—</b>
+        <span class="t-name">{{ $t("延迟") }}</span>
+        <b class="mono t-val">{{ rttText }}</b>
+        <span class="t-name right">{{ $t("连接") }}</span>
+        <b class="mono t-val">{{ tr?.conns ?? 0 }}</b>
       </div>
-      <div class="t-row">
-        <AppIcon name="up" :size="12" />
-        <span class="t-name">{{ $t("上行") }}</span>
-        <span class="t-bar"><i style="width: 0" /></span>
-        <b class="mono t-val">—</b>
+      <template v-if="panelMode">
+        <div class="t-row">
+          <span class="t-name">{{ $t("今日下行") }}</span>
+          <b class="mono t-val">{{ formatBytes(tr?.todayIn ?? 0) }}</b>
+          <span class="t-name right">{{ $t("今日上行") }}</span>
+          <b class="mono t-val">{{ formatBytes(tr?.todayOut ?? 0) }}</b>
+        </div>
+        <div class="t-row">
+          <span class="t-name">{{ $t("实时下行") }}</span>
+          <b class="mono t-val">{{ formatRate(tr?.inRate ?? 0) }}</b>
+          <span class="t-name right">{{ $t("实时上行") }}</span>
+          <b class="mono t-val">{{ formatRate(tr?.outRate ?? 0) }}</b>
+        </div>
+      </template>
+      <div v-else class="t-note">
+        {{ $t("frpc 只提供连接延迟，不提供流量统计；在「设置 → frps 面板」里填写面板地址后，这里会显示今日流量与实时速率。") }}
       </div>
     </div>
 
@@ -169,15 +259,45 @@ const events = computed(() => {
       </div>
     </div>
 
-    <div v-if="p.state === 'error'" class="err-strip">
+    <div v-if="errorText" class="err-strip">
       <AppIcon name="warn" :size="14" />
-      {{ $t("最近一次启动失败：") }}<span class="mono">port already used</span
-      >{{ $t("（remote_port 6010 已被占用），换一个端口或停止冲突项目后重试。") }}
+      {{ $t("最近一次失败：") }}<span class="mono err-text">{{ errorText }}</span>
+      <button class="btn sm err-link" @click="store.select(p.id)">{{ $t("查看日志") }}</button>
     </div>
     <div v-else class="ok-strip">
       <AppIcon name="shield" :size="14" />
-      {{ hostedHint }}
+      {{ bottomHint }}
     </div>
+
+    <el-dialog
+      v-model="diagOpen"
+      :title="$t('一键诊断')"
+      width="520px"
+      align-center
+      class="diag-dialog"
+    >
+      <div v-if="diagBusy" class="diag-loading">{{ $t("正在检测服务器、端口与隧道…") }}</div>
+      <template v-else-if="report">
+        <div class="diag-summary" :class="{ bad: !report.ok }">
+          <AppIcon :name="report.ok ? 'ok' : 'warn'" :size="14" />
+          {{ report.ok ? $t("全部检查通过") : $t("有项目需要处理") }}
+        </div>
+        <div class="diag-list">
+          <div v-for="s in report.steps" :key="s.key" class="diag-row">
+            <span class="diag-ico" :class="s.ok ? 'ok' : 'bad'">
+              <AppIcon :name="s.ok ? 'ok' : 'close'" :size="12" />
+            </span>
+            <span class="diag-name">{{ $t(STEP_NAMES[s.key] ?? s.key) }}</span>
+            <span class="diag-detail mono">{{ s.detail }}</span>
+            <span v-if="s.ms" class="diag-ms mono">{{ s.ms }} ms</span>
+          </div>
+        </div>
+      </template>
+      <template #footer>
+        <button class="btn" @click="runDiag">{{ $t("重新检测") }}</button>
+        <button class="btn accent" @click="diagOpen = false">{{ $t("关闭") }}</button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -229,6 +349,39 @@ const events = computed(() => {
   white-space: nowrap;
 }
 
+.spark-wrap {
+  position: relative;
+  height: 44px;
+  margin: var(--sp-2) var(--sp-2) 0;
+  border: 1px solid var(--line);
+  background: var(--bg-panel);
+  overflow: hidden;
+}
+.spark {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+.spark-mid {
+  stroke: var(--line);
+  stroke-width: 0.4;
+  stroke-dasharray: 2 2;
+}
+.spark-line {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+}
+.spark-empty {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  font-size: var(--fs-1);
+  color: var(--text-faint);
+}
+
 .t-row {
   display: flex;
   align-items: center;
@@ -241,27 +394,23 @@ const events = computed(() => {
   border-top: 1px solid var(--line);
 }
 .t-name {
-  width: 28px;
   flex: none;
   color: var(--text-dim);
 }
-.t-bar {
-  flex: 1;
-  height: 4px;
-  background: var(--bg-hover);
-  border: 1px solid var(--line);
-}
-.t-bar i {
-  display: block;
-  height: 100%;
-  background: var(--accent);
-  opacity: 0.8;
+.t-name.right {
+  margin-left: auto;
 }
 .t-val {
-  min-width: 64px;
+  min-width: 58px;
   text-align: right;
   font-size: var(--fs-1);
   color: var(--text);
+}
+.t-note {
+  padding: var(--sp-1) var(--sp-2) var(--sp-2);
+  font-size: var(--fs-1);
+  line-height: 1.6;
+  color: var(--text-faint);
 }
 
 .tunnel-body {
@@ -370,5 +519,87 @@ const events = computed(() => {
   border-color: var(--red-line);
   background: var(--red-soft);
   color: var(--text);
+}
+.err-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.err-link {
+  margin-left: auto;
+  flex: none;
+}
+
+.diag-loading {
+  padding: var(--sp-3);
+  text-align: center;
+  color: var(--text-faint);
+  font-size: var(--fs-2);
+}
+.diag-summary {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  padding: var(--sp-1) var(--sp-2);
+  margin-bottom: var(--sp-2);
+  border: 1px solid var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--text);
+  font-size: var(--fs-2);
+}
+.diag-summary.bad {
+  border-color: var(--red-line);
+  background: var(--red-soft);
+}
+.diag-list {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--line);
+}
+.diag-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  padding: var(--sp-1) var(--sp-2);
+  font-size: var(--fs-2);
+}
+.diag-row + .diag-row {
+  border-top: 1px solid var(--line);
+}
+.diag-ico {
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  flex: none;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+}
+.diag-ico.ok {
+  color: var(--accent);
+  border-color: var(--accent-line);
+}
+.diag-ico.bad {
+  color: var(--red);
+  border-color: var(--red-line);
+}
+.diag-name {
+  width: 96px;
+  flex: none;
+  color: var(--text-dim);
+}
+.diag-detail {
+  flex: 1;
+  min-width: 0;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.diag-ms {
+  flex: none;
+  color: var(--text-faint);
+  font-size: var(--fs-1);
 }
 </style>

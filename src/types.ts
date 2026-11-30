@@ -73,6 +73,12 @@ export interface Project {
   transport?: TransportConfig | null;
   /** 是否已安装成系统服务（Windows 用 SCM，macOS 用 launchd LaunchAgent，均由服务托管运行） */
   serviceInstalled?: boolean;
+  /** 高级模式：手写的原始 frpc.toml；非空时直接使用，不再由表单生成 */
+  tomlOverride?: string;
+  /** 项目备注 */
+  notes?: string;
+  /** 由外部文件（.frptm / frpc.toml）导入而来，其版本可标为「外部导入」 */
+  imported?: boolean;
 }
 
 export type FieldKind = "text" | "number" | "password";
@@ -272,4 +278,95 @@ export interface TransportConfig {
 export interface AppPaths {
   projects: string;
   config: string;
+}
+
+/** frps 面板（可选）：填了才能读到真实流量 */
+export interface FrpsPanel {
+  enabled: boolean;
+  addr: string;
+  port: number;
+  user: string;
+  password: string;
+}
+
+/** 窗口尺寸与位置记忆 */
+export interface WindowState {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  maximized: boolean;
+}
+
+/** 断线通知 */
+export interface NotifySettings {
+  enabled: boolean;
+  sound: boolean;
+}
+
+/** 一个运行采样点：时间、服务器往返延迟、上下行速率（字节/秒，来自 frps 面板） */
+export interface TrafficSample {
+  t: number;
+  rtt: number;
+  inRate: number;
+  outRate: number;
+}
+
+export interface TrafficState {
+  todayIn: number;
+  todayOut: number;
+  conns: number;
+  rtt: number;
+  /** 实时速率（字节/秒），只有 frps 面板模式才有 */
+  inRate?: number;
+  outRate?: number;
+  /** panel = frps 面板真实流量；rtt = 只有连接延迟 */
+  source: "panel" | "rtt";
+  samples: TrafficSample[];
+  updatedAt: number;
+}
+
+export interface BackupFile {
+  file: string;
+  time: number;
+  size: number;
+}
+
+export interface DiagnosisStep {
+  key: string;
+  ok: boolean;
+  detail: string;
+  ms?: number;
+}
+
+export interface DiagnosisReport {
+  ok: boolean;
+  steps: DiagnosisStep[];
+}
+
+export interface PortCheck {
+  inUse: boolean;
+  known: boolean;
+  owner: string | null;
+  detail: string;
+}
+
+export interface TcpProbe {
+  ok: boolean;
+  ms: number;
+  detail: string;
+}
+
+export interface DnsResult {
+  ok: boolean;
+  ms: number;
+  addrs: string[];
+  detail: string;
+}
+
+/** TLS 握手探测结果（含证书链校验） */
+export interface TlsProbe {
+  ok: boolean;
+  ms: number;
+  detail: string;
 }

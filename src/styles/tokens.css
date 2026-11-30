@@ -305,6 +305,13 @@ body {
   background: var(--red-soft);
 }
 
+/* 外部导入：来自项目文件而不是版本库，用中性色区分 */
+.tag.ext {
+  color: var(--text-dim);
+  border-color: var(--line-strong);
+  background: var(--bg-hover);
+}
+
 /* ---------- Element Plus 微调 ---------- */
 .el-button {
   border-radius: 2px;

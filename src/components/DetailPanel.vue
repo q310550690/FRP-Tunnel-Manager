@@ -123,14 +123,18 @@ async function removeProject() {
     ElMessage.warning(t("请先卸载服务，再删除项目"));
     return;
   }
-  const message = running.value
-    ? t("删除「{name}」后，本地的 frpc.toml 与运行日志会一并删除，且无法恢复。项目正在运行，删除前会先停止。", {
-        name: proj.proxy.name || proj.name,
-      })
-    : t("删除「{name}」后，本地的 frpc.toml 与运行日志会一并删除，且无法恢复。", { name: proj.proxy.name || proj.name });
+  const name = proj.proxy.name || proj.name;
+  // 外部导入的项目只是从列表移除，磁盘上的 frpc.toml / 日志属于外部文件，收编后才归本程序管理
+  const message = proj.imported
+    ? running.value
+      ? t("删除「{name}」只是把它从列表移除，不会删除导入的 frpc.toml 与日志文件。项目正在运行，删除前会先停止。", { name })
+      : t("删除「{name}」只是把它从列表移除，不会删除导入的 frpc.toml 与日志文件。", { name })
+    : running.value
+      ? t("删除「{name}」后，本地的 frpc.toml 与运行日志会一并删除，且无法恢复。项目正在运行，删除前会先停止。", { name })
+      : t("删除「{name}」后，本地的 frpc.toml 与运行日志会一并删除，且无法恢复。", { name });
   try {
-    await ElMessageBox.confirm(message, t("删除项目"), {
-      confirmButtonText: t("删除"),
+    await ElMessageBox.confirm(message, proj.imported ? t("移除项目") : t("删除项目"), {
+      confirmButtonText: proj.imported ? t("移除") : t("删除"),
       cancelButtonText: t("取消"),
       type: "warning",
       confirmButtonClass: "el-button--danger",
@@ -139,7 +143,7 @@ async function removeProject() {
     return;
   }
   const id = proj.id;
-  await run(() => store.deleteProject(id), t("项目已删除"));
+  await run(() => store.deleteProject(id), proj.imported ? t("已从列表移除") : t("项目已删除"));
 }
 
 /** 未安装 frpc 时的统一提示：确认后直接跳到设置页的 FRP 版本区 */
@@ -178,6 +182,9 @@ async function needFrp(version: string) {
           :title="$t('安装 / 卸载服务需要管理员权限')"
           >{{ $t("非管理员") }}</span
         >
+        <span v-if="p.imported" class="tag ext" :title="$t('由外部文件导入，使用项目自带的 frp 版本')">{{
+          $t("外部导入")
+        }}</span>
         <span
           v-if="installed"
           class="tag on"
@@ -198,9 +205,14 @@ async function needFrp(version: string) {
           <AppIcon :name="installed ? 'uninstall' : 'install'" :size="13" />
           {{ installed ? $t("卸载服务") : $t("安装服务") }}
         </button>
-        <button class="btn danger" :disabled="busy" :title="$t('删除项目及本地配置与日志')" @click="removeProject">
+        <button
+          class="btn danger"
+          :disabled="busy"
+          :title="p.imported ? $t('从列表移除，不删除导入的 frpc.toml 与日志') : $t('删除项目及本地配置与日志')"
+          @click="removeProject"
+        >
           <AppIcon name="trash" :size="13" />
-          {{ $t("删除") }}
+          {{ p.imported ? $t("移除") : $t("删除") }}
         </button>
       </div>
     </header>
@@ -231,16 +243,6 @@ async function needFrp(version: string) {
       <div class="pane-head">
         <span class="label">{{ $t("运行日志") }}</span>
         <span class="hint mono">./projects/{{ p.id }}/frpc.log</span>
-        <span class="pane-actions">
-          <button class="btn sm">
-            <AppIcon name="trash" :size="12" />
-            {{ $t("清空") }}
-          </button>
-          <button class="btn sm" :class="{ accent: store.logAutoScroll }" @click="store.toggleLogAutoScroll()">
-            <AppIcon name="down" :size="12" />
-            {{ $t("自动滚动") }}
-          </button>
-        </span>
       </div>
       <div class="pane-body"><el-scrollbar ref="logScroll"><LogsTab /></el-scrollbar></div>
     </section>

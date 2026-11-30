@@ -50,7 +50,7 @@ const missingAsset = ref(false);
 const MIN_CHECK_SPIN_MS = 650;
 
 let progressUnlisten: UnlistenFn | undefined;
-let startupTimer: ReturnType<typeof setTimeout> | undefined;
+let startupTimer: number | undefined;
 let stopLoadedWatch: (() => void) | undefined;
 let initialized = false;
 

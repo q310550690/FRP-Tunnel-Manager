@@ -1,8 +1,10 @@
 <script setup lang="ts">
-import { nextTick, reactive, ref, watch } from "vue";
+import { computed, nextTick, reactive, ref, watch } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { invoke } from "@tauri-apps/api/core";
 import { useAppStore, type ExternalFrp, type ServerConfig, type SettingsFocus } from "@/stores/app";
+import type { FrpsPanel, NotifySettings } from "@/types";
+import { buildFrpsToml, type FrpsOptions } from "@/utils/toml";
 import { LOCALES, locale, t } from "@/i18n";
 import AppIcon from "./AppIcon.vue";
 
@@ -28,6 +30,92 @@ const picked = ref(false);
 const pickingFrpc = ref(false);
 const backupBusy = ref(false);
 
+/* 断线通知 / frps 面板：与服务器设置一样即时保存 */
+const notifyDraft = ref<NotifySettings>({ ...store.notify });
+const panelDraft = ref<FrpsPanel>({ ...store.frpsPanel });
+watch(notifyDraft, () => store.updateNotify({ ...notifyDraft.value }), { deep: true });
+watch(panelDraft, () => store.updateFrpsPanel({ ...panelDraft.value }), { deep: true });
+
+/* frps 服务端配置生成：只在本地生成文本，不写用户的服务器 */
+const frpsOpen = ref(false);
+
+/* 版本列表 = 版本库 + 导入项目引用、但版本库里还没有的版本 */
+/** 版本号排序用：0.72.0 → 72_000 */
+function verNum(v: string) {
+  const [a, b, c] = v.split(".").map((x) => Number(x) || 0);
+  return a * 1_000_000 + b * 1_000 + c;
+}
+
+/* 版本列表 = 版本库行 + 导入项目自带的版本（同号也单独成行） */
+const repoRows = computed(() => {
+  const normal = store.versionList.map((v) => ({
+    version: v.version,
+    installed: v.installed,
+    external: false,
+    inRepo: true,
+    size: v.size,
+    count: store.versionUsage(v.version),
+  }));
+  const externals = store.importedVersionRefs.map((r) => ({
+    version: r.version,
+    installed: false,
+    external: true,
+    inRepo: store.versionList.some((v) => v.version === r.version),
+    size: undefined as string | undefined,
+    count: r.count,
+  }));
+  return [...normal, ...externals].sort(
+    (a, b) => verNum(b.version) - verNum(a.version) || Number(a.external) - Number(b.external),
+  );
+});
+const frpsSaving = ref(false);
+const frpsDraft = ref<FrpsOptions>({
+  bindPort: 7000,
+  vhostHTTPPort: 80,
+  vhostHTTPSPort: 443,
+  subDomainHost: "",
+  dashboardPort: 7500,
+  dashboardUser: "admin",
+  dashboardPassword: "",
+  authMethod: "token",
+  token: store.server.token,
+});
+const frpsToml = computed(() =>
+  buildFrpsToml({ ...frpsDraft.value, token: frpsDraft.value.authMethod === "token" ? frpsDraft.value.token : "" }),
+);
+
+async function copyFrps() {
+  try {
+    await navigator.clipboard.writeText(frpsToml.value);
+    ElMessage.success(t("已复制 frps.toml"));
+  } catch {
+    ElMessage.error(t("复制失败"));
+  }
+}
+
+async function saveFrps() {
+  if (!inTauri) {
+    ElMessage.warning(t("浏览器预览环境无法写文件"));
+    return;
+  }
+  frpsSaving.value = true;
+  try {
+    const { save } = await import("@tauri-apps/plugin-dialog");
+    const path = await save({
+      defaultPath: "frps.toml",
+      filters: [{ name: "TOML", extensions: ["toml"] }],
+    });
+    if (!path) return;
+    await store.writeTextFile(path, frpsToml.value + "\n");
+    ElMessage.success(t("已保存 frps.toml"));
+    frpsOpen.value = false;
+  } catch (e) {
+    ElMessage.error(String(e));
+  } finally {
+    frpsSaving.value = false;
+  }
+}
+
 watch(
   () => props.modelValue,
   (open) => {
@@ -40,6 +128,8 @@ watch(
     cfgPath.value = store.paths.config;
     Object.assign(netDraft, store.network);
     mirrorDraft.value = store.network.mirror;
+    Object.assign(notifyDraft.value, store.notify);
+    Object.assign(panelDraft.value, store.frpsPanel);
     void store.fetchReleases();
     // 等弹窗过渡结束再定位，否则 scrollIntoView 会被动画打断
     setTimeout(() => focusSection(props.focus ?? null), 120);
@@ -404,31 +494,6 @@ async function importConfig() {
 
     <el-scrollbar max-height="62vh" class="settings-scroll">
       <div class="settings">
-        <!-- 界面语言 -->
-        <div class="section">
-          <div class="section-head"><span class="label">{{ $t("界面语言") }}</span></div>
-          <div class="rows">
-            <div class="row">
-              <label>{{ $t("语言") }}</label>
-              <div class="ctl">
-                <el-select
-                  :model-value="locale"
-                  style="width: 220px"
-                  @update:model-value="changeLocale"
-                >
-                  <el-option
-                    v-for="item in LOCALES"
-                    :key="item.code"
-                    :label="item.label"
-                    :value="item.code"
-                  />
-                </el-select>
-                <span class="hint">{{ $t("切换后立即生效，并保存到本地配置。") }}</span>
-              </div>
-            </div>
-          </div>
-        </div>
-
         <!-- FRP 版本 -->
         <div ref="frpSection" class="section" :class="{ 'focus-flash': flash === 'frp' }">
           <div class="section-head">
@@ -456,27 +521,44 @@ async function importConfig() {
 
           <el-scrollbar max-height="228px" class="repo-scroll">
           <div class="repo">
-            <div v-for="v in store.versionList" :key="v.version" class="repo-row">
+            <div
+              v-for="v in repoRows"
+              :key="`${v.version}-${v.external ? 'ext' : 'repo'}`"
+              class="repo-row"
+            >
               <span class="mono ver">{{ v.version }}</span>
-              <span class="tag" :class="{ on: v.installed }">{{
+              <span v-if="v.external" class="tag ext">{{ $t("外部导入") }}</span>
+              <span v-else class="tag" :class="{ on: v.installed }">{{
                 v.installed ? $t("已安装") : $t("未安装")
               }}</span>
               <span class="hint mono">{{
-                $t("{count} 个项目", { count: store.versionUsage(v.version) })
+                v.external
+                  ? $t("{count} 个项目引用", { count: v.count })
+                  : $t("{count} 个项目", { count: v.count })
               }}</span>
               <span class="hint mono size">{{ v.installed ? v.size ?? "—" : "—" }}</span>
               <span class="spacer" />
-              <button v-if="v.installed && v.version === store.defaultVersion" class="btn current" disabled>
-                {{ $t("已默认") }}
-              </button>
-              <button v-else-if="v.installed" class="btn" @click="setDefault(v.version)">
-                {{ $t("设为默认") }}
-              </button>
-              <button v-if="v.installed" class="btn danger" @click="remove(v.version)">
-                <AppIcon name="trash" :size="12" />{{ $t("删除") }}
-              </button>
+              <template v-if="!v.external">
+                <button v-if="v.installed && v.version === store.defaultVersion" class="btn current" disabled>
+                  {{ $t("已默认") }}
+                </button>
+                <button v-else-if="v.installed" class="btn" @click="setDefault(v.version)">
+                  {{ $t("设为默认") }}
+                </button>
+                <button v-if="v.installed" class="btn danger" @click="remove(v.version)">
+                  <AppIcon name="trash" :size="12" />{{ $t("删除") }}
+                </button>
+                <button
+                  v-else
+                  class="btn accent"
+                  :disabled="!!store.installProgress[v.version] && store.installProgress[v.version].phase !== 'done'"
+                  @click="install(v.version)"
+                >
+                  <AppIcon name="down" :size="12" />{{ progressText(v.version) }}
+                </button>
+              </template>
               <button
-                v-else
+                v-else-if="!v.inRepo"
                 class="btn accent"
                 :disabled="!!store.installProgress[v.version] && store.installProgress[v.version].phase !== 'done'"
                 @click="install(v.version)"
@@ -689,6 +771,104 @@ async function importConfig() {
           </div>
         </div>
 
+        <!-- 通知 -->
+        <div class="section">
+          <div class="section-head"><span class="label">{{ $t("通知") }}</span></div>
+          <div class="rows">
+            <div class="row">
+              <label>{{ $t("隧道断线提醒") }}</label>
+              <div class="ctl switch-ctl">
+                <el-switch v-model="notifyDraft.enabled" />
+                <span class="hint">{{ $t("frpc 异常退出导致断线时发一条系统通知（首次使用会申请通知权限）。") }}</span>
+              </div>
+            </div>
+            <div class="row">
+              <label>{{ $t("提示音") }}</label>
+              <div class="ctl switch-ctl">
+                <el-switch v-model="notifyDraft.sound" :disabled="!notifyDraft.enabled" />
+                <span class="hint">{{ $t("通知时同时播放系统提示音。") }}</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- frps 面板 -->
+        <div class="section">
+          <div class="section-head">
+            <span class="label">{{ $t("frps 面板") }}</span>
+            <span class="hint">{{ $t("可选：填写后显示真实流量") }}</span>
+          </div>
+          <div class="rows">
+            <div class="row">
+              <label>{{ $t("启用") }}</label>
+              <div class="ctl switch-ctl">
+                <el-switch v-model="panelDraft.enabled" />
+                <span class="hint">{{ $t("frpc 本身不提供流量统计；填写 frps 面板账号后，概览页显示今日流量与实时速率。") }}</span>
+              </div>
+            </div>
+            <template v-if="panelDraft.enabled">
+              <div class="row">
+                <label>{{ $t("面板地址") }}</label>
+                <div class="ctl">
+                  <el-input v-model="panelDraft.addr" :placeholder="$t('例如 203.0.113.10')" />
+                  <span class="hint">{{ $t("frps 的 webServer 地址，只填主机名或 IP，不要带 http://。") }}</span>
+                </div>
+              </div>
+              <div class="row">
+                <label>{{ $t("面板端口") }}</label>
+                <div class="ctl">
+                  <el-input-number v-model="panelDraft.port" :min="1" :max="65535" controls-position="right" />
+                  <span class="hint">{{ $t("frps 配置里的 webServer.port，默认 7500。") }}</span>
+                </div>
+              </div>
+              <div class="row">
+                <label>{{ $t("面板用户名") }}</label>
+                <div class="ctl"><el-input v-model="panelDraft.user" /></div>
+              </div>
+              <div class="row">
+                <label>{{ $t("面板密码") }}</label>
+                <div class="ctl">
+                  <el-input v-model="panelDraft.password" type="password" show-password />
+                  <span class="hint">{{ $t("仅保存在本机配置里，不会上传。") }}</span>
+                </div>
+              </div>
+            </template>
+            <div class="row">
+              <label>{{ $t("服务端配置") }}</label>
+              <div class="ctl">
+                <button class="btn" @click="frpsOpen = true">
+                  <AppIcon name="server" :size="12" />{{ $t("生成 frps.toml") }}
+                </button>
+                <span class="hint">{{ $t("没有面板时也可以先在这里生成 frps 配置，拷到服务器上。") }}</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 界面语言 -->
+        <div class="section">
+          <div class="section-head"><span class="label">{{ $t("界面语言") }}</span></div>
+          <div class="rows">
+            <div class="row">
+              <label>{{ $t("语言") }}</label>
+              <div class="ctl">
+                <el-select
+                  :model-value="locale"
+                  @update:model-value="changeLocale"
+                >
+                  <el-option
+                    v-for="item in LOCALES"
+                    :key="item.code"
+                    :label="item.label"
+                    :value="item.code"
+                  />
+                </el-select>
+                <span class="hint">{{ $t("切换后立即生效，并保存到本地配置。") }}</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
         <!-- 帮助 -->
         <div class="section">
           <div class="section-head"><span class="label">{{ $t("帮助") }}</span></div>
@@ -707,6 +887,64 @@ async function importConfig() {
         </div>
       </div>
     </el-scrollbar>
+
+    <el-dialog v-model="frpsOpen" :title="$t('生成 frps.toml')" width="560px" align-center append-to-body>
+      <div class="rows">
+        <div class="row">
+          <label>{{ $t("监听端口") }}</label>
+          <div class="ctl"><el-input-number v-model="frpsDraft.bindPort" :min="1" :max="65535" controls-position="right" /></div>
+        </div>
+        <div class="row">
+          <label>{{ $t("HTTP 端口") }}</label>
+          <div class="ctl">
+            <el-input-number v-model="frpsDraft.vhostHTTPPort" :min="0" :max="65535" controls-position="right" />
+            <span class="hint">{{ $t("vhostHTTPPort：HTTP 代理入口，0 表示不启用") }}</span>
+          </div>
+        </div>
+        <div class="row">
+          <label>{{ $t("HTTPS 端口") }}</label>
+          <div class="ctl">
+            <el-input-number v-model="frpsDraft.vhostHTTPSPort" :min="0" :max="65535" controls-position="right" />
+            <span class="hint">{{ $t("vhostHTTPSPort：HTTPS 代理入口，0 表示不启用") }}</span>
+          </div>
+        </div>
+        <div class="row">
+          <label>{{ $t("泛域名") }}</label>
+          <div class="ctl"><el-input v-model="frpsDraft.subDomainHost" placeholder="example.com" /></div>
+        </div>
+        <div class="row">
+          <label>{{ $t("面板端口") }}</label>
+          <div class="ctl"><el-input-number v-model="frpsDraft.dashboardPort" :min="0" :max="65535" controls-position="right" /></div>
+        </div>
+        <div class="row">
+          <label>{{ $t("面板账号") }}</label>
+          <div class="ctl"><el-input v-model="frpsDraft.dashboardUser" /></div>
+        </div>
+        <div class="row">
+          <label>{{ $t("面板密码") }}</label>
+          <div class="ctl"><el-input v-model="frpsDraft.dashboardPassword" type="password" show-password /></div>
+        </div>
+        <div class="row">
+          <label>{{ $t("认证方式") }}</label>
+          <div class="ctl">
+            <el-select v-model="frpsDraft.authMethod">
+              <el-option label="Token" value="token" />
+              <el-option :label="$t('不认证')" value="none" />
+            </el-select>
+          </div>
+        </div>
+        <div v-if="frpsDraft.authMethod === 'token'" class="row">
+          <label>Token</label>
+          <div class="ctl"><el-input v-model="frpsDraft.token" type="password" show-password /></div>
+        </div>
+      </div>
+      <pre class="mono preview-code frps-preview">{{ frpsToml }}</pre>
+      <template #footer>
+        <button class="btn" @click="copyFrps">{{ $t("复制") }}</button>
+        <button class="btn" :disabled="frpsSaving" @click="saveFrps">{{ $t("保存 frps.toml") }}</button>
+        <button class="btn accent" @click="frpsOpen = false">{{ $t("关闭") }}</button>
+      </template>
+    </el-dialog>
   </el-dialog>
 </template>
 
@@ -826,6 +1064,17 @@ async function importConfig() {
 }
 .spin {
   animation: spin 1s linear infinite;
+}
+.frps-preview {
+  margin: var(--sp-2) 0 0;
+  max-height: 220px;
+  overflow: auto;
+  padding: var(--sp-2);
+  border: 1px solid var(--line);
+  background: var(--bg);
+  font-size: var(--fs-2);
+  line-height: 1.6;
+  color: var(--text-dim);
 }
 .section {
   border-radius: var(--radius);

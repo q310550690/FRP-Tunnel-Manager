@@ -3,6 +3,7 @@ pub mod frpc_import;
 pub mod paths;
 pub mod proc;
 pub mod svc;
+pub mod tools;
 pub mod update;
 pub mod versions;
 
@@ -367,6 +368,7 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .manage(proc::Procs::default())
         .invoke_handler(tauri::generate_handler![
             greet,
@@ -396,13 +398,26 @@ pub fn run() {
             proc::proc_info,
             proc::proc_logs,
             proc::project_read_log,
+            proc::project_clear_log,
+            proc::project_log_text,
             proc::frpc_status,
+            tools::tcp_probe,
+            tools::tls_probe,
+            tools::dns_resolve,
+            tools::port_check,
+            tools::frps_proxy_stats,
+            tools::backup_save,
+            tools::backup_list,
+            tools::backup_read,
+            tools::toml_validate,
+            tools::project_dir_path,
             svc::platform_info,
             svc::service_install,
             svc::service_uninstall,
             svc::service_control,
             svc::service_restart,
-            svc::service_query
+            svc::service_query,
+            svc::service_state
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

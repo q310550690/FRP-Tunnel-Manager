@@ -96,6 +96,26 @@ pub fn service_query(name: String, id: Option<String>) -> Result<SvcResult, Stri
 }
 
 /// 由 query 的输出判断托管进程是否在运行（自检用）
+/// 服务状态（给前端轮询用）：是否已安装 + 是否正在运行。
+/// 前端不再自己解析各平台的 sc/launchctl/systemctl 输出。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceStateInfo {
+    pub installed: bool,
+    pub running: bool,
+}
+
+#[tauri::command]
+pub fn service_state(name: String, id: Option<String>) -> Result<ServiceStateInfo, String> {
+    let result = imp::query(&name, id.as_deref())?;
+    let installed = result.output.trim() != "not-installed";
+    Ok(ServiceStateInfo {
+        installed,
+        running: installed && imp::is_running(&result.output),
+    })
+}
+
+#[allow(dead_code)]
 pub fn query_running(output: &str) -> bool {
     imp::is_running(output)
 }

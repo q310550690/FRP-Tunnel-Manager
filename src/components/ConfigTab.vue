@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from "vue";
+import { computed, nextTick, reactive, ref, watch } from "vue";
 import { useAppStore } from "@/stores/app";
-import { adminPort } from "@/utils/toml";
+import { adminPort, buildVisitorToml } from "@/utils/toml";
 import {
   TEMPLATES,
   templateByKey,
+  type BackupFile,
   type FieldDef,
   type ProxyType,
   type ServerConfig,
@@ -22,7 +23,7 @@ import {
   optimLabel,
   templateName,
 } from "@/i18n/labels";
-import { ElMessage } from "element-plus";
+import { ElMessage, ElMessageBox } from "element-plus";
 import AppIcon from "./AppIcon.vue";
 
 const store = useAppStore();
@@ -88,7 +89,7 @@ const effectiveTransport = computed<TransportConfig>(() =>
 );
 /** 已安装版本 + 项目当前版本（版本被删掉时也不至于显示空白） */
 const versionOptions = computed(() => {
-  const list = [...store.versions];
+  const list = [...store.versionOptions];
   if (form.version && !list.includes(form.version)) list.unshift(form.version);
   return list;
 });
@@ -144,7 +145,6 @@ function reset() {
   Object.assign(transport, p.transport ?? store.globalTransport);
 }
 
-watch(project, reset, { immediate: true });
 watch(optims, () => { void loadRdp(); }, { immediate: true });
 
 const toml = computed(() => {
@@ -191,6 +191,209 @@ const toml = computed(() => {
   return lines.join("\n");
 });
 
+// ───────────────────────── 原始 TOML 双视图 ─────────────────────────
+const rawMode = ref(false);
+const rawText = ref("");
+const rawBusy = ref(false);
+
+function enterRaw() {
+  rawText.value = (project.value?.tomlOverride ?? toml.value).trimEnd();
+  rawMode.value = true;
+}
+
+async function saveRaw() {
+  const p = project.value;
+  if (!p) return;
+  rawBusy.value = true;
+  try {
+    await store.saveRawToml(p.id, rawText.value);
+    ElMessage.success(t("原始配置已保存，重启服务后生效"));
+    rawMode.value = false;
+  } catch (e) {
+    ElMessage.error(t("TOML 校验失败：{error}", { error: String(e) }));
+  } finally {
+    rawBusy.value = false;
+  }
+}
+
+function cancelRaw() {
+  rawMode.value = false;
+}
+
+/** 外部导入的项目：收编成本软件管理的普通项目，改用本机 frp 版本 */
+const adoptBusy = ref(false);
+const adoptTarget = ref("");
+const adoptPct = computed(() => (adoptTarget.value ? (store.installProgress[adoptTarget.value]?.pct ?? 0) : 0));
+
+async function adoptSystemVersion() {
+  const p = project.value;
+  if (!p) return;
+  // 优先沿用项目自带的版本：系统里没有这个版本就先下载，实在不在版本库才退回默认版本
+  const own = (p.version || "").trim();
+  const repo = own ? store.versionList.find((v) => v.version === own) : undefined;
+  const target = own && repo ? own : store.defaultVersion || store.versions[0] || "";
+  if (!target) {
+    ElMessage.warning(t("请先在设置里安装并指定一个 frp 版本"));
+    return;
+  }
+  const needInstall = !!repo && !repo.installed;
+  const size = repo?.size ? ` (${repo.size})` : "";
+  const body = needInstall
+    ? t(
+        "系统里还没有 frp {version}{size}，需要先下载安装到版本库。之后会把当前项目导入的 frpc.toml 收进本软件统一管理，并改用该版本；该项目不再标记为「外部导入」。",
+        { version: target, size },
+      )
+    : own && !repo
+      ? t(
+          "项目自带的 frp 版本「{own}」不在版本库中，只能用系统 frp 版本 {version}。之后会把当前项目导入的 frpc.toml 收进本软件统一管理，并不再标记为「外部导入」。",
+          { own, version: target },
+        )
+      : t(
+          "会把当前项目导入的 frpc.toml 收进本软件统一管理（写入 projects/{id}/frpc.toml），并改用系统 frp 版本 {version}；之后该项目不再标记为「外部导入」。",
+          { id: p.id, version: target },
+        );
+  try {
+    await ElMessageBox.confirm(body, t("使用系统 frp 版本"), {
+      confirmButtonText: needInstall ? t("下载并使用") : t("使用"),
+      cancelButtonText: t("取消"),
+      type: "info",
+    });
+  } catch {
+    return;
+  }
+  if (needInstall) {
+    adoptBusy.value = true;
+    adoptTarget.value = target;
+    try {
+      const r = await store.installVersion(target);
+      if (!r.ok) {
+        ElMessage.error(t("下载安装失败：{reason}", { reason: r.reason ?? "" }));
+        return;
+      }
+      ElMessage.success(t("已安装 frp {version}", { version: target }));
+    } finally {
+      adoptBusy.value = false;
+    }
+  }
+  await store.adoptImportedProject(p.id, target);
+  ElMessage.success(t("已改用系统 frp 版本 {version}", { version: target }));
+}
+
+function resetOverride() {
+  const p = project.value;
+  if (!p) return;
+  store.resetTomlOverride(p.id);
+  rawMode.value = false;
+  ElMessage.success(t("已还原为表单生成"));
+}
+
+// ───────────────────────── 历史备份 ─────────────────────────
+const backupOpen = ref(false);
+const backupBusy = ref(false);
+const backups = ref<BackupFile[]>([]);
+
+async function openBackups() {
+  const p = project.value;
+  if (!p) return;
+  backupOpen.value = true;
+  backupBusy.value = true;
+  try {
+    backups.value = await store.listBackups(p.id);
+  } finally {
+    backupBusy.value = false;
+  }
+}
+
+async function useBackup(file: string) {
+  const p = project.value;
+  if (!p) return;
+  try {
+    rawText.value = (await store.readBackup(p.id, file)).trimEnd();
+    backupOpen.value = false;
+    rawMode.value = true;
+    ElMessage.success(t("已载入备份，可检查后保存"));
+  } catch (e) {
+    ElMessage.error(String(e));
+  }
+}
+
+function fmtTime(sec: number): string {
+  const d = new Date(sec * 1000);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+// ───────────────────────── 端口检测 / 冲突 ─────────────────────────
+const checking = ref(false);
+
+async function checkPort() {
+  const p = project.value;
+  if (!p) return;
+  checking.value = true;
+  try {
+    const r = await store.checkLocalPort(Number(form.localPort), form.localIP);
+    if (r.inUse) {
+      ElMessage.warning({
+        message: r.known
+          ? t("本地端口 {port} 已被占用：{owner}", { port: form.localPort, owner: r.owner || r.detail })
+          : t("本地端口 {port} 已被占用（无法识别占用进程）", { port: form.localPort }),
+        duration: 5000,
+        showClose: true,
+      });
+    } else {
+      ElMessage.success(t("本地端口 {port} 可用", { port: form.localPort }));
+    }
+  } catch (e) {
+    ElMessage.error(String(e));
+  } finally {
+    checking.value = false;
+  }
+}
+
+const conflicts = computed(() => (project.value ? store.conflictsFor(project.value) : { remote: [], names: [] }));
+
+// ───────────────────────── stcp/xtcp 访问端 ─────────────────────────
+const visitorOpen = ref(false);
+const visitor = reactive({ bindAddr: "127.0.0.1", bindPort: 6000 });
+const qrUrl = ref("");
+
+const visitorToml = computed(() => {
+  const p = project.value;
+  if (!p) return "";
+  return (
+    buildVisitorToml(p, effectiveServer.value, effectiveTransport.value, {
+      bindAddr: visitor.bindAddr,
+      bindPort: visitor.bindPort,
+      secretKey: form.secretKey,
+    }) ?? ""
+  );
+});
+
+async function openVisitor() {
+  if (!visitorToml.value) {
+    ElMessage.warning(t("访问端配置只用于 STCP / XTCP"));
+    return;
+  }
+  visitorOpen.value = true;
+  qrUrl.value = "";
+  await nextTick();
+  try {
+    const mod = await import("qrcode");
+    qrUrl.value = await mod.default.toDataURL(visitorToml.value, { margin: 1, width: 208, errorCorrectionLevel: "L" });
+  } catch {
+    /* 二维码生成失败时只显示文本 */
+  }
+}
+
+async function copyVisitor() {
+  try {
+    await navigator.clipboard.writeText(visitorToml.value);
+    ElMessage.success(t("访问端配置已复制"));
+  } catch {
+    ElMessage.error(t("复制失败"));
+  }
+}
+
 function save() {
   const p = project.value;
   if (!p) return;
@@ -213,18 +416,40 @@ function save() {
   p.optim = next;
   ElMessage({ message: t("已保存，重启服务后生效"), type: "success", duration: 2000 });
 }
+watch(project, () => {
+  reset();
+  rawMode.value = false;
+  rawText.value = "";
+  visitorOpen.value = false;
+}, { immediate: true });
 </script>
 
 <template>
   <div class="panel">
     <Teleport to="#cfg-actions" defer>
+      <button class="btn sm" @click="openBackups"><AppIcon name="clock" :size="12" />{{ $t("备份") }}</button>
       <button class="btn sm" @click="reset"><AppIcon name="restart" :size="12" />{{ $t("还原") }}</button>
       <button class="btn sm accent" @click="save"><AppIcon name="ok" :size="12" />{{ $t("保存配置") }}</button>
     </Teleport>
 
+    <div v-if="project?.imported" class="override-note import-note">
+      <AppIcon name="inbox" :size="13" />
+      <span class="flex1">{{ $t("外部导入 · 自带 frp {version}", { version: project.version || $t("未指定") }) }}</span>
+      <button class="btn sm accent" :disabled="adoptBusy" @click="adoptSystemVersion">
+        {{ adoptBusy ? $t("下载中 {pct}%", { pct: adoptPct }) : $t("使用系统 frp 版本") }}
+      </button>
+    </div>
+
+    <div v-if="project?.tomlOverride && !rawMode" class="override-note">
+      <AppIcon name="warn" :size="13" />
+      <span class="flex1">{{ $t("当前项目使用原始 frpc.toml，下方表单改动不会进入配置。") }}</span>
+      <button class="btn sm" @click="resetOverride">{{ $t("还原为表单") }}</button>
+    </div>
+
     <div class="section">
       <div class="section-head">
         <span class="label">{{ $t("项目") }}</span>
+        <span v-if="project?.imported" class="tag ext">{{ $t("外部导入") }}</span>
       </div>
       <div class="rows">
         <div class="row">
@@ -341,6 +566,7 @@ function save() {
               <el-option label="HTTP" value="http" />
               <el-option label="HTTPS" value="https" />
               <el-option label="STCP" value="stcp" />
+              <el-option label="XTCP" value="xtcp" />
             </el-select>
           </div>
         </div>
@@ -355,6 +581,10 @@ function save() {
           <label>{{ $t("本地端口") }}</label>
           <div class="ctl">
             <el-input-number v-model="form.localPort" :min="1" :max="65535" size="small" controls-position="right" />
+            <button class="btn sm" :disabled="checking" @click="checkPort">
+              <AppIcon name="activity" :size="11" />{{ checking ? $t("检测中…") : $t("检测占用") }}
+            </button>
+            <span class="hint">{{ $t("检测本机上该端口是否已有程序在监听") }}</span>
           </div>
         </div>
         <div v-if="showRemote" class="row">
@@ -362,6 +592,28 @@ function save() {
           <div class="ctl">
             <el-input-number v-model="form.remotePort" :min="1" :max="65535" size="small" controls-position="right" />
             <span class="hint">{{ $t("服务器上暴露的端口，外部用「服务器地址:该端口」访问") }}</span>
+            <span v-if="conflicts.remote.length" class="hint bad">
+              {{ $t("与「{names}」的公网端口重复", { names: conflicts.remote.map((x) => x.name).join("、") }) }}
+            </span>
+          </div>
+        </div>
+        <div class="row">
+          <label>{{ $t("代理名") }}</label>
+          <div class="ctl">
+            <span class="mono">{{ form.name }}</span>
+            <span v-if="conflicts.names.length" class="hint bad">
+              {{ $t("与「{names}」的代理名重复", { names: conflicts.names.map((x) => x.name).join("、") }) }}
+            </span>
+            <span v-else class="hint">{{ $t("frpc 中代理名必须唯一；修改项目名称不会自动改它。") }}</span>
+          </div>
+        </div>
+        <div v-if="isStcp" class="row">
+          <label>{{ $t("访问端") }}</label>
+          <div class="ctl">
+            <button class="btn sm" @click="openVisitor">
+              <AppIcon name="link" :size="11" />{{ $t("生成访问端配置") }}
+            </button>
+            <span class="hint">{{ $t("STCP / XTCP 需要访问端，生成后连同密钥一起发给对方。") }}</span>
           </div>
         </div>
       </div>
@@ -455,15 +707,164 @@ function save() {
 
     <div class="section">
       <div class="section-head">
-        <span class="label">{{ $t("生成的 frpc.toml") }}</span>
-        <span class="hint mono">./projects/{{ project?.id }}/frpc.toml</span>
+        <span class="label">{{ rawMode ? $t("原始 frpc.toml") : $t("生成的 frpc.toml") }}</span>
+        <span v-if="!rawMode" class="hint mono">./projects/{{ project?.id }}/frpc.toml</span>
+        <span class="flex1" />
+        <template v-if="rawMode">
+          <button class="btn sm" @click="cancelRaw">{{ $t("取消") }}</button>
+          <button class="btn sm accent" :disabled="rawBusy" @click="saveRaw">{{ $t("保存原始配置") }}</button>
+        </template>
+        <button v-else class="btn sm" @click="enterRaw"><AppIcon name="terminal" :size="12" />{{ $t("原始 TOML") }}</button>
       </div>
-      <pre class="mono preview-code">{{ toml }}</pre>
+      <el-input
+        v-if="rawMode"
+        v-model="rawText"
+        type="textarea"
+        :rows="16"
+        class="raw-editor"
+        spellcheck="false"
+      />
+      <pre v-else class="mono preview-code">{{ toml }}</pre>
+      <div v-if="rawMode" class="hint pad">
+        {{ $t("保存前会做 TOML 语法校验；保存后该内容优先于表单，启动与服务都会使用它。") }}
+      </div>
     </div>
+
+    <el-dialog v-model="backupOpen" :title="$t('历史备份')" width="560px" align-center>
+      <div v-if="backupBusy" class="hint pad">{{ $t("读取中…") }}</div>
+      <div v-else-if="backups.length === 0" class="hint pad">
+        {{ $t("还没有备份。每次启动服务前会自动保存一份。") }}
+      </div>
+      <div v-else class="bk-list">
+        <div v-for="b in backups" :key="b.file" class="bk-row">
+          <span class="mono bk-time">{{ fmtTime(b.time) }}</span>
+          <span class="mono bk-size">{{ (b.size / 1024).toFixed(1) }} KB</span>
+          <span class="mono bk-file">{{ b.file }}</span>
+          <button class="btn sm" @click="useBackup(b.file)">{{ $t("载入") }}</button>
+        </div>
+      </div>
+      <template #footer>
+        <button class="btn" @click="backupOpen = false">{{ $t("关闭") }}</button>
+      </template>
+    </el-dialog>
+
+    <el-dialog v-model="visitorOpen" :title="$t('访问端配置')" width="560px" align-center>
+      <div class="rows">
+        <div class="row">
+          <label>{{ $t("监听地址") }}</label>
+          <div class="ctl"><el-input v-model="visitor.bindAddr" size="small" /></div>
+        </div>
+        <div class="row">
+          <label>{{ $t("监听端口") }}</label>
+          <div class="ctl">
+            <el-input-number v-model="visitor.bindPort" :min="1" :max="65535" size="small" controls-position="right" />
+            <span class="hint">{{ $t("对方访问 127.0.0.1:该端口 即可") }}</span>
+          </div>
+        </div>
+        <div class="row">
+          <label>secretKey</label>
+          <div class="ctl">
+            <span class="mono">{{ form.secretKey || $t("未设置（请在下方表单填写）") }}</span>
+            <span class="hint">{{ $t("访问端必须与服务端使用同一个 secretKey。") }}</span>
+          </div>
+        </div>
+      </div>
+      <pre class="mono preview-code">{{ visitorToml }}</pre>
+      <div v-if="qrUrl" class="qr-wrap">
+        <img :src="qrUrl" alt="visitor" />
+        <span class="hint">{{ $t("扫码保存这段配置") }}</span>
+      </div>
+      <template #footer>
+        <button class="btn" @click="copyVisitor">{{ $t("复制配置") }}</button>
+        <button class="btn accent" @click="visitorOpen = false">{{ $t("关闭") }}</button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
 <style scoped>
+.flex1 {
+  flex: 1;
+}
+.override-note {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  padding: var(--sp-1) var(--sp-2);
+  border: 1px solid var(--amber);
+  background: color-mix(in srgb, var(--amber) 10%, transparent);
+  color: var(--text);
+  font-size: var(--fs-2);
+}
+.import-note {
+  border-color: var(--accent-line);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+}
+.override-note .flex1 {
+  min-width: 0;
+}
+.hint.bad {
+  color: var(--red);
+}
+.pad {
+  padding: var(--sp-2);
+}
+.raw-editor :deep(textarea) {
+  font-family: var(--font-mono);
+  font-size: var(--fs-2);
+  line-height: 1.6;
+  border-radius: 0;
+}
+.bk-list {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--line);
+  max-height: 320px;
+  overflow-y: auto;
+}
+.bk-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-1) var(--sp-2);
+  font-size: var(--fs-2);
+}
+.bk-row + .bk-row {
+  border-top: 1px solid var(--line);
+}
+.bk-time {
+  flex: none;
+  color: var(--text);
+}
+.bk-size {
+  flex: none;
+  color: var(--text-faint);
+  font-size: var(--fs-1);
+  width: 64px;
+  text-align: right;
+}
+.bk-file {
+  flex: 1;
+  min-width: 0;
+  color: var(--text-faint);
+  font-size: var(--fs-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.qr-wrap {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  margin-top: var(--sp-2);
+}
+.qr-wrap img {
+  width: 128px;
+  height: 128px;
+  image-rendering: pixelated;
+  background: #fff;
+  padding: 4px;
+}
 .group-label {
   padding: var(--sp-1) var(--sp-2);
   font-size: var(--fs-1);

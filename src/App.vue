@@ -23,15 +23,76 @@ function applyTheme() {
 }
 
 watch(() => store.theme, applyTheme, { immediate: true });
+/* ─────────────── 窗口尺寸 / 位置记忆 ───────────────
+   只记住普通状态下的位置与大小；最大化时保留上一次普通尺寸，还原后窗口不会跳成全屏大小。 */
+const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+let unlistenWin: (() => void)[] = [];
+let saveTimer: number | undefined;
+
+function scheduleSave() {
+  if (!inTauri) return;
+  window.clearTimeout(saveTimer);
+  saveTimer = window.setTimeout(() => void saveWindow(), 500);
+}
+
+async function saveWindow() {
+  if (!inTauri) return;
+  try {
+    const { getCurrentWindow } = await import("@tauri-apps/api/window");
+    const win = getCurrentWindow();
+    const [pos, size, max] = await Promise.all([win.outerPosition(), win.outerSize(), win.isMaximized()]);
+    const prev = store.windowState;
+    if (max && prev) {
+      store.setWindowState({ ...prev, maximized: true });
+      return;
+    }
+    store.setWindowState({ x: pos.x, y: pos.y, w: size.width, h: size.height, maximized: max });
+  } catch {
+    /* 非桌面环境或窗口 API 不可用时忽略 */
+  }
+}
+
+async function initWindowState() {
+  if (!inTauri) return;
+  try {
+    const { getCurrentWindow } = await import("@tauri-apps/api/window");
+    const { PhysicalPosition, PhysicalSize } = await import("@tauri-apps/api/dpi");
+    const win = getCurrentWindow();
+    const saved = store.windowState;
+    if (saved) {
+      try {
+        // 显示器可能已经拔掉，坐标离谱时只恢复尺寸，保持系统默认位置
+        if (Math.abs(saved.x) < 20000 && Math.abs(saved.y) < 20000) {
+          await win.setPosition(new PhysicalPosition(saved.x, saved.y));
+        }
+        await win.setSize(new PhysicalSize(Math.max(900, saved.w), Math.max(560, saved.h)));
+        if (saved.maximized) await win.maximize();
+      } catch {
+        /* 位置 / 尺寸恢复失败时保持默认窗口 */
+      }
+    }
+    unlistenWin = [await win.onResized(scheduleSave), await win.onMoved(scheduleSave)];
+  } catch {
+    /* 忽略 */
+  }
+}
+
 onMounted(() => {
   applyTheme();
   mq.addEventListener("change", applyTheme);
   // 读取上次保存的项目与设置（<exe>/config/store.json）
-  void store.load().then(() => { void store.fetchReleases(); store.startPolling(); });
+  void store.load().then(() => {
+    void store.fetchReleases();
+    store.startPolling();
+    void initWindowState();
+  });
 });
 onBeforeUnmount(() => {
   mq.removeEventListener("change", applyTheme);
   store.stopPolling();
+  window.clearTimeout(saveTimer);
+  for (const off of unlistenWin) off();
+  void saveWindow();
 });
 
 function refresh() {

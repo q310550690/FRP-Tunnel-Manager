@@ -2,20 +2,33 @@ import { defineStore } from "pinia";
 import { computed, ref, watch } from "vue";
 import type {
   AppPaths,
+  BackupFile,
+  DiagnosisReport,
+  DiagnosisStep,
+  DnsResult,
   FrpVersion,
+  FrpsPanel,
   ImportedFrpc,
+  NotifySettings,
+  PortCheck,
   Project,
   ProxyConfig,
   ServerConfig,
   ServiceState,
+  TcpProbe,
+  TlsProbe,
+  TrafficState,
   TransportConfig,
+  WindowState,
 } from "@/types";
 import { templateByKey } from "@/types";
 import { PROJECT_COLORS, TEMPLATE_ICONS } from "@/icons";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { adminPort, buildToml } from "@/utils/toml";
+import { formatUptime } from "@/utils/format";
 import { isLocaleCode, locale, setLocale, t } from "@/i18n";
+import { MOCK, MOCK_SERVER, MOCK_TRANSPORT, mockErrors, mockLogs, mockProjects, mockTraffic } from "@/mock";
 
 export type FilterKey = "all" | "running" | "stopped" | "error";
 export type ThemeMode = "system" | "dark" | "light";
@@ -200,6 +213,12 @@ export const useAppStore = defineStore("app", () => {
     pendingUpdate: PendingUpdate | null;
     /** 界面语言 */
     locale: string;
+    /** 断线通知 */
+    notify: NotifySettings;
+    /** frps 面板（可选） */
+    frpsPanel: FrpsPanel;
+    /** 窗口尺寸与位置 */
+    windowState: WindowState | null;
   }
 
   /** 是否已经完成（或跳过）新手引导 */
@@ -212,7 +231,7 @@ export const useAppStore = defineStore("app", () => {
 
   function snapshot(): PersistShape {
     return {
-      version: 4,
+      version: 5,
       projects: projects.value,
       selectedId: selectedId.value,
       server: server.value,
@@ -224,12 +243,25 @@ export const useAppStore = defineStore("app", () => {
       onboarded: onboarded.value,
       pendingUpdate: pendingUpdate.value,
       locale: locale.value,
+      notify: notify.value,
+      frpsPanel: frpsPanel.value,
+      windowState: windowState.value,
     };
   }
 
-  // ───────────────────────── 运行时状态（不落盘） ─────────────────────────
+  /** 运行时状态（不落盘） */
   const projectLogs = ref<Record<string, string[]>>({});
   const tunnelOk = ref<Record<string, boolean>>({});
+  /** 最近一次真实错误（启动失败、进程异常退出），不是写死的文案 */
+  const projectErrors = ref<Record<string, string>>({});
+  /** 连接延迟 / 流量采样（不落盘） */
+  const traffic = ref<Record<string, TrafficState>>({});
+  /** 断线通知设置（落盘） */
+  const notify = ref<NotifySettings>({ enabled: true, sound: false });
+  /** frps 面板（可选）：填了才能显示真实流量 */
+  const frpsPanel = ref<FrpsPanel>({ enabled: false, addr: "", port: 7500, user: "admin", password: "" });
+  /** 窗口尺寸与位置记忆（落盘） */
+  const windowState = ref<WindowState | null>(null);
 
   const isAdmin = ref(false);
   /** 平台能力（服务形态、自启语义…），由 Rust 侧 platform_info 提供 */
@@ -275,6 +307,56 @@ export const useAppStore = defineStore("app", () => {
     if (arr.length > 800) arr.splice(0, arr.length - 800);
   }
 
+  /** 去掉日志前缀里的时间戳与级别，留下人话 */
+  function cleanLogLine(line: string): string {
+    return line
+      .replace(/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(\.\d+)?\s*/, "")
+      .replace(/^\[[A-Za-z]+\]\s*/, "")
+      .replace(/^\[[^\]]*\.go:\d+\]\s*/, "")
+      .trim();
+  }
+
+  /** 从日志里挑出最后一条真正的错误（用于错误条与断线通知） */
+  function lastErrorLine(lines: string[] | undefined): string {
+    if (!lines?.length) return "";
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const line = lines[i]?.trim() ?? "";
+      if (!line) continue;
+      if (/\[E\]|level=error|\bERROR\b|\bERRO\b|error:/i.test(line)) {
+        const text = cleanLogLine(line);
+        if (text) return text;
+      }
+    }
+    return "";
+  }
+
+  function setProjectError(id: string, message: string) {
+    const text = message?.trim();
+    if (text) projectErrors.value[id] = text;
+  }
+
+  function clearProjectError(id: string) {
+    delete projectErrors.value[id];
+  }
+
+  /** 系统通知：只在桌面端、且用户没有关掉通知时发 */
+  async function fireNotify(title: string, body: string) {
+    if (!inTauri() || !notify.value.enabled) return;
+    try {
+      const mod = await import("@tauri-apps/plugin-notification");
+      let granted = await mod.isPermissionGranted();
+      if (!granted) granted = (await mod.requestPermission()) === "granted";
+      if (!granted) return;
+      mod.sendNotification({
+        title,
+        body,
+        sound: notify.value.sound ? "default" : undefined,
+      });
+    } catch {
+      /* 通知失败不影响主流程 */
+    }
+  }
+
   /** 绑定 Rust 侧事件（只绑定一次） */
   function bindEvents() {
     if (eventsBound || !inTauri()) return;
@@ -287,11 +369,21 @@ export const useAppStore = defineStore("app", () => {
     void listen<{ id: string }>("frpc-exit", (e) => {
       const id = e.payload.id;
       const p = projects.value.find((x) => x.id === id);
+      const wasRunning = !!p && (p.state === "running" || p.state === "starting");
       if (p && p.state !== "stopped") {
-        p.state = "stopped";
+        const err = lastErrorLine(projectLogs.value[id]);
+        if (err) projectErrors.value[id] = err;
+        p.state = err ? "error" : "stopped";
         p.pid = undefined;
         p.uptime = undefined;
         tunnelOk.value[id] = false;
+        delete traffic.value[id];
+        if (wasRunning) {
+          void fireNotify(
+            err ? t("隧道异常退出") : t("隧道已断开"),
+            err ? `${p.name}：${err}` : p.name,
+          );
+        }
       }
       delete procPid.value[id];
     });
@@ -350,6 +442,37 @@ export const useAppStore = defineStore("app", () => {
         if (data.defaultVersion) defaultVersion.value = data.defaultVersion;
         if (data.theme) theme.value = data.theme;
         if (isLocaleCode(data.locale)) setLocale(data.locale);
+        if (data.notify) {
+          notify.value = {
+            enabled: data.notify.enabled !== false,
+            sound: data.notify.sound === true,
+          };
+        }
+        if (data.frpsPanel) {
+          frpsPanel.value = {
+            enabled: data.frpsPanel.enabled === true,
+            addr: typeof data.frpsPanel.addr === "string" ? data.frpsPanel.addr : "",
+            port: Number(data.frpsPanel.port) || 7500,
+            user: typeof data.frpsPanel.user === "string" ? data.frpsPanel.user : "admin",
+            password: typeof data.frpsPanel.password === "string" ? data.frpsPanel.password : "",
+          };
+        }
+        if (data.windowState) {
+          const w = data.windowState;
+          if (
+            Number.isFinite(w.w) && Number.isFinite(w.h) &&
+            Number.isFinite(w.x) && Number.isFinite(w.y) &&
+            (w.w as number) >= 800 && (w.h as number) >= 500
+          ) {
+            windowState.value = {
+              x: w.x,
+              y: w.y,
+              w: w.w,
+              h: w.h,
+              maximized: w.maximized === true,
+            };
+          }
+        }
         if (data.pendingUpdate) {
           const u = data.pendingUpdate as Partial<PendingUpdate>;
           if (
@@ -375,6 +498,17 @@ export const useAppStore = defineStore("app", () => {
     } catch (e) {
       console.warn("读取本地数据失败：", e);
     }
+    // 截图/演示模式：用固定假数据铺满界面，且不落盘、不轮询
+    if (MOCK) {
+      projects.value = mockProjects();
+      selectedId.value = projects.value[0]?.id ?? "";
+      traffic.value = mockTraffic();
+      projectLogs.value = mockLogs();
+      Object.assign(projectErrors.value, mockErrors());
+      server.value = { ...MOCK_SERVER };
+      globalTransport.value = { ...MOCK_TRANSPORT };
+      onboarded.value = true;
+    }
     loaded.value = true;
     guideOpen.value = !onboarded.value;
     bindEvents();
@@ -387,7 +521,7 @@ export const useAppStore = defineStore("app", () => {
   let persistTimer: ReturnType<typeof setTimeout> | undefined;
   /** 防抖写盘，任何项目/设置变动都会落盘 */
   function persist() {
-    if (!inTauri() || persisting) return;
+    if (MOCK || !inTauri() || persisting) return;
     if (persistTimer) clearTimeout(persistTimer);
     persistTimer = setTimeout(() => {
       persisting = true;
@@ -518,6 +652,50 @@ export const useAppStore = defineStore("app", () => {
   const versions = computed(() =>
     versionList.value.filter((v) => v.installed).map((v) => v.version)
   );
+
+  /** 仅被项目引用、但本机版本库里没有的版本（通常来自导入的项目文件） */
+  const projectVersionRefs = computed(() => {
+    const known = new Set(versionList.value.map((v) => v.version));
+    const map = new Map<string, number>();
+    for (const p of projects.value) {
+      const v = (p.version || "").trim();
+      if (v && !known.has(v)) map.set(v, (map.get(v) ?? 0) + 1);
+    }
+    return [...map.entries()]
+      .sort((a, b) => cmpVersion(b[0], a[0]))
+      .map(([version, count]) => ({ version, count }));
+  });
+
+  /** 被导入项目引用到的版本：设置页里单独成行，标「外部导入」 */
+  const importedVersionRefs = computed(() => {
+    const map = new Map<string, number>();
+    for (const p of projects.value) {
+      const v = (p.version || "").trim();
+      if (v && p.imported) map.set(v, (map.get(v) ?? 0) + 1);
+    }
+    return [...map.entries()]
+      .sort((a, b) => cmpVersion(b[0], a[0]))
+      .map(([version, count]) => ({ version, count }));
+  });
+  const importedVersions = computed(
+    () => new Set(importedVersionRefs.value.map((r) => r.version)),
+  );
+
+  /** 项目版本下拉可选项：已安装版本在前，导入项目带来的版本排在后面 */
+  const versionOptions = computed(() => {
+    const out = [...versions.value];
+    const seen = new Set(out);
+    for (const v of [
+      ...projectVersionRefs.value.map((r) => r.version),
+      ...importedVersions.value,
+    ]) {
+      if (v && !seen.has(v)) {
+        seen.add(v);
+        out.push(v);
+      }
+    }
+    return out;
+  });
   const hasInstalledFrp = computed(() => versionList.value.some((v) => v.installed));
 
   const selected = computed<Project | undefined>(() =>
@@ -738,7 +916,21 @@ export const useAppStore = defineStore("app", () => {
 
   // ───────────────────────── 真实进程 / 服务 ─────────────────────────
   async function projectTomlText(p: Project) {
+    if (p.tomlOverride?.trim()) return p.tomlOverride.trimEnd() + "\n";
     return buildToml(p, server.value, globalTransport.value);
+  }
+
+  /** 启动前先留一份配置快照，配置改坏了还能回滚 */
+  async function saveBackup(id: string, toml: string) {
+    if (!inTauri()) return null;
+    try {
+      return await invoke<{ file: string; created: boolean; count: number }>("backup_save", {
+        id,
+        toml,
+      });
+    } catch {
+      return null;
+    }
   }
 
   async function startProject(id: string): Promise<void> {
@@ -760,6 +952,7 @@ export const useAppStore = defineStore("app", () => {
     p.state = "starting";
     try {
       const toml = await projectTomlText(p);
+      void saveBackup(id, toml);
       const info = await invoke<ProcInfo>("proc_start", {
         id,
         name: p.name,
@@ -768,11 +961,13 @@ export const useAppStore = defineStore("app", () => {
       });
       p.state = "running";
       p.pid = info.pid ?? undefined;
-      p.uptime = "刚刚";
+      p.uptime = t("刚刚");
       p.updatedAt = nowText();
+      clearProjectError(id);
       if (info.pid) procPid.value[id] = info.pid;
     } catch (e) {
       p.state = "error";
+      setProjectError(id, String(e).replace(/^Error:\s*/, ""));
       throw e;
     }
   }
@@ -780,14 +975,16 @@ export const useAppStore = defineStore("app", () => {
   async function stopProject(id: string): Promise<void> {
     const p = projects.value.find((x) => x.id === id);
     if (!p) return;
-    if (inTauri()) {
-      await invoke("proc_stop", { id }).catch(() => undefined);
-    }
+    // 先标记停止，避免 frpc-exit 事件把手动停止误判成「断线」
     p.state = "stopped";
     p.pid = undefined;
     p.uptime = undefined;
     tunnelOk.value[id] = false;
     delete procPid.value[id];
+    delete traffic.value[id];
+    if (inTauri()) {
+      await invoke("proc_stop", { id }).catch(() => undefined);
+    }
   }
 
   async function restartProject(id: string): Promise<void> {
@@ -846,13 +1043,16 @@ export const useAppStore = defineStore("app", () => {
     if (p.state === "running" || p.state === "starting") {
       await stopProject(id);
     }
-    if (inTauri()) {
+    // 外部导入的项目只从本程序移除：磁盘上的 frpc.toml 与日志属于外部文件，不能删
+    if (inTauri() && p.imported !== true) {
       await invoke("project_delete", { id });
     }
     projects.value.splice(idx, 1);
     delete projectLogs.value[id];
     delete tunnelOk.value[id];
     delete procPid.value[id];
+    delete projectErrors.value[id];
+    delete traffic.value[id];
     if (selectedId.value === id) {
       const next = projects.value[Math.min(idx, projects.value.length - 1)];
       selectedId.value = next?.id ?? "";
@@ -949,6 +1149,7 @@ export const useAppStore = defineStore("app", () => {
         proxy,
         serviceName: `FRP Tunnel · ${name}`,
         version,
+        imported: true,
         state: "stopped",
         updatedAt: "刚刚",
         server: ownServer ? { ...ownServer } : null,
@@ -1068,6 +1269,7 @@ export const useAppStore = defineStore("app", () => {
     };
     const color = readText(v.color).trim();
     if (color) project.color = color;
+    if (v.imported === true) project.imported = true;
     if (v.server !== undefined && v.server !== null) {
       if (!isRecord(v.server)) return `${where}的服务器配置格式不正确`;
       project.server = readServer(v.server, server.value);
@@ -1213,42 +1415,211 @@ export const useAppStore = defineStore("app", () => {
     return { ok: true, count: projects.value.length };
   }
 
-  /** 轮询：进程是否还活着 + 隧道是否真的连上（frpc /api/status） */
-  async function pollOnce() {
-    if (!inTauri()) return;
-    for (const p of projects.value) {
-      if (p.serviceInstalled) continue;
-      if (p.state !== "running" && p.state !== "starting") continue;
+  // ───────────────────────── 轮询：真实状态 + 延迟 / 流量采样 ─────────────────────────
+  /** 曲线最多保留的采样点 */
+  const TRAFFIC_SAMPLES = 60;
+  /** frps 面板上次的累计流量，用于算实时速率 */
+  const panelCache = new Map<string, { tin: number; tout: number; at: number }>();
+  let pollBusy = false;
+
+  function trafficOf(id: string): TrafficState {
+    return (
+      traffic.value[id] ??
+      (traffic.value[id] = {
+        todayIn: 0,
+        todayOut: 0,
+        conns: 0,
+        rtt: 0,
+        inRate: 0,
+        outRate: 0,
+        source: "rtt",
+        samples: [],
+        updatedAt: Date.now(),
+      })
+    );
+  }
+
+  function serverOf(p: Project): ServerConfig {
+    return p.server ?? server.value;
+  }
+
+  /** 读 frpc 的 admin API，判断隧道是否真的连上服务器 */
+  async function checkTunnel(p: Project): Promise<boolean> {
+    try {
+      const raw = await invoke<string>("frpc_status", { port: adminPort(p.id) });
+      let status = "";
       try {
-        const info = await invoke<ProcInfo>("proc_info", { id: p.id });
-        if (!info.running) {
-          p.state = "stopped";
-          p.pid = undefined;
-          p.uptime = undefined;
-          tunnelOk.value[p.id] = false;
-          continue;
-        }
-        p.pid = info.pid ?? p.pid;
-        p.uptime = `${Math.max(1, Math.floor(info.uptime / 60))} 分钟`;
-        const port = adminPort(p.id);
-        try {
-          const raw = await invoke<string>("frpc_status", { port });
-          tunnelOk.value[p.id] = /"status"\s*:\s*"running"/.test(raw);
-          if (!tunnelOk.value[p.id] && /"status"\s*:\s*"error"/.test(raw)) p.state = "error";
-        } catch {
-          tunnelOk.value[p.id] = false;
-        }
+        status = String((JSON.parse(raw) as { status?: string }).status ?? "");
       } catch {
-        /* 单次探测失败不影响整体 */
+        status = /"status"\s*:\s*"([a-z]+)"/.exec(raw)?.[1] ?? "";
       }
-    }
-    if (projects.value.some((p) => p.state === "running" || p.state === "starting")) {
-      p_updateNow();
+      const ok = status === "running";
+      tunnelOk.value[p.id] = ok;
+      if (!ok && status === "error") p.state = "error";
+      return ok;
+    } catch {
+      tunnelOk.value[p.id] = false;
+      return false;
     }
   }
 
-  function p_updateNow() {
-    /* 占位：轮询本身不写盘，避免频繁 persist */
+  /** 手动进程：进程还活着吗 + 隧道连上了吗 */
+  async function refreshProcState(p: Project): Promise<void> {
+    if (p.state !== "running" && p.state !== "starting") return;
+    const info = await invoke<ProcInfo>("proc_info", { id: p.id });
+    if (!info.running) {
+      // 进程没了：frpc-exit 事件通常已把真实原因写进 projectErrors
+      p.state = projectErrors.value[p.id] ? "error" : "stopped";
+      p.pid = undefined;
+      p.uptime = undefined;
+      tunnelOk.value[p.id] = false;
+      delete traffic.value[p.id];
+      return;
+    }
+    p.pid = info.pid ?? p.pid;
+    p.uptime = info.uptime ? formatUptime(info.uptime) : "刚刚";
+    if (p.state === "starting") p.state = "running";
+    await checkTunnel(p);
+  }
+
+  /** 服务托管：以前这里直接 continue，状态永远停在「安装那一刻」 */
+  async function refreshServiceState(p: Project): Promise<void> {
+    const st = await invoke<{ installed: boolean; running: boolean }>("service_state", {
+      name: p.serviceName,
+      id: p.id,
+    });
+    if (!st.installed) {
+      p.serviceInstalled = false;
+      p.state = "stopped";
+      p.pid = undefined;
+      p.uptime = undefined;
+      tunnelOk.value[p.id] = false;
+      delete traffic.value[p.id];
+      return;
+    }
+    p.serviceInstalled = true;
+    if (!st.running) {
+      p.state = "stopped";
+      p.pid = undefined;
+      p.uptime = undefined;
+      tunnelOk.value[p.id] = false;
+      delete traffic.value[p.id];
+      return;
+    }
+    p.state = "running";
+    p.uptime = t("服务托管");
+    await checkTunnel(p);
+  }
+
+  /** frps 面板：只有用户填了面板地址才查询真实流量（frpc 本身没有流量指标） */
+  async function refreshPanelStats(live: Project[]): Promise<void> {
+    const panel = frpsPanel.value;
+    if (!panel.enabled || !panel.addr || !live.length) return;
+    const kinds = [...new Set(live.map((p) => p.proxy.type))];
+    const byName = new Map<string, { tin: number; tout: number; conns: number }>();
+    for (const kind of kinds) {
+      try {
+        const raw = await invoke<string>("frps_proxy_stats", {
+          addr: panel.addr,
+          port: panel.port,
+          user: panel.user,
+          password: panel.password,
+          kind,
+        });
+        const proxies = (JSON.parse(raw) as { proxies?: Array<Record<string, unknown>> }).proxies ?? [];
+        for (const it of proxies) {
+          const name = String(it.name ?? "");
+          if (!name) continue;
+          byName.set(name, {
+            tin: Number(it.todayTrafficIn) || 0,
+            tout: Number(it.todayTrafficOut) || 0,
+            conns: Number(it.curConns) || 0,
+          });
+        }
+      } catch {
+        /* 面板不可用就退回延迟曲线 */
+      }
+    }
+    const now = Date.now();
+    for (const p of live) {
+      const hit = byName.get(p.proxy.name);
+      if (!hit) continue;
+      const st = trafficOf(p.id);
+      const prev = panelCache.get(p.id);
+      if (prev) {
+        const dt = Math.max(1, (now - prev.at) / 1000);
+        st.inRate = Math.max(0, (hit.tin - prev.tin) / dt);
+        st.outRate = Math.max(0, (hit.tout - prev.tout) / dt);
+      }
+      panelCache.set(p.id, { tin: hit.tin, tout: hit.tout, at: now });
+      st.source = "panel";
+      st.todayIn = hit.tin;
+      st.todayOut = hit.tout;
+      st.conns = hit.conns;
+      st.updatedAt = now;
+    }
+  }
+
+  /** 服务器往返延迟：每个项目每个轮询周期测一次 TCP 连接耗时 */
+  async function probeLatency(p: Project): Promise<void> {
+    const srv = serverOf(p);
+    if (!srv.addr) return;
+    const st = trafficOf(p.id);
+    try {
+      const r = await invoke<TcpProbe>("tcp_probe", {
+        host: srv.addr,
+        port: srv.port,
+        timeoutMs: 2500,
+      });
+      st.rtt = r.ok ? r.ms : 0;
+    } catch {
+      st.rtt = 0;
+    }
+    st.updatedAt = Date.now();
+    st.samples.push({
+      t: st.updatedAt,
+      rtt: st.rtt,
+      inRate: st.inRate ?? 0,
+      outRate: st.outRate ?? 0,
+    });
+    if (st.samples.length > TRAFFIC_SAMPLES) {
+      st.samples.splice(0, st.samples.length - TRAFFIC_SAMPLES);
+    }
+  }
+
+  /** 轮询：进程 / 服务是否还活着 + 隧道是否真的连上 + 延迟/流量采样 */
+  async function pollOnce() {
+    if (MOCK || !inTauri() || pollBusy) return;
+    pollBusy = true;
+    try {
+      for (const p of projects.value) {
+        try {
+          if (p.serviceInstalled) await refreshServiceState(p);
+          else await refreshProcState(p);
+        } catch {
+          /* 单个项目的探测失败不影响其它项目 */
+        }
+      }
+      const live = projects.value.filter((p) => p.state === "running" || p.state === "starting");
+      if (frpsPanel.value.enabled) await refreshPanelStats(live);
+      for (const p of live) {
+        if (!frpsPanel.value.enabled) {
+          const st = trafficOf(p.id);
+          st.source = "rtt";
+          st.todayIn = 0;
+          st.todayOut = 0;
+          st.conns = tunnelOk.value[p.id] ? 1 : 0;
+        }
+        await probeLatency(p);
+      }
+      // 已停止的项目不再保留采样，避免内存里越积越多
+      for (const id of Object.keys(traffic.value)) {
+        const p = projects.value.find((x) => x.id === id);
+        if (!p || (p.state !== "running" && p.state !== "starting")) delete traffic.value[id];
+      }
+    } finally {
+      pollBusy = false;
+    }
   }
 
   function startPolling() {
@@ -1270,6 +1641,374 @@ export const useAppStore = defineStore("app", () => {
     } catch {
       /* ignore */
     }
+  }
+
+  // ───────────────────────── 项目操作（右键菜单 / 单项目导入导出） ─────────────────────────
+  function uniqueServiceName(base: string): string {
+    const used = new Set(projects.value.map((p) => p.serviceName));
+    if (!used.has(base)) return base;
+    let n = 2;
+    while (used.has(`${base} ${n}`)) n++;
+    return `${base} ${n}`;
+  }
+
+  function renameProject(id: string, name: string): void {
+    const p = projects.value.find((x) => x.id === id);
+    if (!p) return;
+    const next = name.trim();
+    if (!next) throw new Error("名称不能为空");
+    p.name = next;
+    p.updatedAt = nowText();
+    persist();
+  }
+
+  async function duplicateProject(id: string): Promise<string> {
+    const src = projects.value.find((x) => x.id === id);
+    if (!src) throw new Error("项目不存在");
+    const copy = JSON.parse(JSON.stringify(src)) as Project;
+    copy.id = `${src.templateKey || "copy"}-${Date.now().toString(36)}`;
+    copy.name = `${src.name} 副本`;
+    copy.serviceName = uniqueServiceName(`${src.serviceName} 副本`);
+    // 代理名在同一台 frps 上必须唯一
+    const usedNames = new Set(projects.value.map((x) => x.proxy.name));
+    const baseName = src.proxy.name || "proxy";
+    let proxyName = `${baseName}-copy`;
+    let seq = 2;
+    while (usedNames.has(proxyName)) proxyName = `${baseName}-copy${seq++}`;
+    copy.proxy.name = proxyName;
+    copy.state = "stopped";
+    copy.serviceInstalled = false;
+    copy.pid = undefined;
+    copy.uptime = undefined;
+    copy.trafficIn = undefined;
+    copy.trafficOut = undefined;
+    copy.updatedAt = nowText();
+    projects.value.push(copy);
+    select(copy.id);
+    persist();
+    return copy.id;
+  }
+
+  const PROJECT_SCHEMA = "frp-tunnel-manager/project";
+  const PROJECT_VERSION = 1;
+
+  function stripProject(p: Project): Record<string, unknown> {
+    return {
+      id: p.id,
+      name: p.name,
+      template: p.template,
+      templateKey: p.templateKey,
+      icon: p.icon,
+      color: p.color ?? null,
+      proxy: p.proxy,
+      serviceName: p.serviceName,
+      version: p.version,
+      server: p.server ?? null,
+      optim: p.optim ?? null,
+      transport: p.transport ?? null,
+      tomlOverride: p.tomlOverride ?? null,
+      notes: p.notes ?? null,
+      imported: p.imported === true ? true : undefined,
+      updatedAt: p.updatedAt,
+    };
+  }
+
+  function exportProjectText(id: string): string {
+    const p = projects.value.find((x) => x.id === id);
+    if (!p) throw new Error("项目不存在");
+    return JSON.stringify(
+      {
+        schema: PROJECT_SCHEMA,
+        version: PROJECT_VERSION,
+        exportedAt: new Date().toISOString(),
+        app: "FRP Tunnel Manager",
+        project: stripProject(p),
+      },
+      null,
+      2,
+    );
+  }
+
+  /** 导入单项目文件（.frptm）：总是新建一个项目，代理名冲突时自动改名 */
+  function importProjectText(text: string): string {
+    let data: { schema?: string; project?: Record<string, unknown> } & Record<string, unknown>;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      throw new Error("不是合法的 JSON 文件");
+    }
+    const raw = (data?.project ?? data) as Record<string, unknown>;
+    if (data?.schema && data.schema !== PROJECT_SCHEMA) {
+      throw new Error("不是本程序的单项目文件（.frptm）");
+    }
+    const rawProxy = raw?.proxy;
+    if (!rawProxy || typeof rawProxy !== "object") throw new Error("文件里没有 proxy 配置");
+    const proxy = JSON.parse(JSON.stringify(rawProxy)) as ProxyConfig;
+    const proxyName = typeof proxy.name === "string" && proxy.name.trim() ? proxy.name.trim() : "import";
+    proxy.name = proxyName;
+    const usedNames = new Set(projects.value.map((x) => x.proxy.name));
+    let seq = 2;
+    while (usedNames.has(proxy.name)) proxy.name = `${proxyName}-${seq++}`;
+    const name =
+      typeof raw.name === "string" && raw.name.trim() ? raw.name.trim() : proxy.name;
+    const project: Project = {
+      id: `${typeof raw.templateKey === "string" ? raw.templateKey : "import"}-${Date.now().toString(36)}`,
+      name,
+      template: typeof raw.template === "string" && raw.template.trim() ? raw.template : name,
+      templateKey: typeof raw.templateKey === "string" ? raw.templateKey : "blank",
+      icon: typeof raw.icon === "string" ? raw.icon : "file",
+      color: typeof raw.color === "string" ? raw.color : undefined,
+      proxy,
+      serviceName: uniqueServiceName(
+        typeof raw.serviceName === "string" && raw.serviceName.trim()
+          ? raw.serviceName.trim()
+          : `FRP Tunnel · ${name}`,
+      ),
+      version:
+        typeof raw.version === "string" && raw.version.trim()
+          ? raw.version.trim()
+          : defaultVersion.value || versions.value[0] || "",
+      state: "stopped",
+      server: (raw.server as ServerConfig | null | undefined) ?? null,
+      optim: (raw.optim as Project["optim"]) ?? undefined,
+      transport: (raw.transport as TransportConfig | null | undefined) ?? null,
+      tomlOverride: typeof raw.tomlOverride === "string" ? raw.tomlOverride : undefined,
+      notes: typeof raw.notes === "string" ? raw.notes : undefined,
+      imported: true,
+      updatedAt: nowText(),
+    };
+    projects.value.push(project);
+    select(project.id);
+    persist();
+    return project.id;
+  }
+
+  // ───────────────────────── 端口占用 / 冲突检测 ─────────────────────────
+  async function checkLocalPort(port: number, ip = "127.0.0.1"): Promise<PortCheck> {
+    if (!inTauri() || !port) return { inUse: false, known: false, owner: null, detail: "" };
+    try {
+      return await invoke<PortCheck>("port_check", { ip: ip?.trim() || "127.0.0.1", port });
+    } catch {
+      return { inUse: false, known: false, owner: null, detail: "" };
+    }
+  }
+
+  /** 同一台 frps 上的公网端口 / 代理名冲突 */
+  function conflictsFor(p: Project): { remote: Project[]; names: Project[] } {
+    const srv = serverOf(p);
+    const same = projects.value.filter((x) => {
+      if (x.id === p.id) return false;
+      const s = serverOf(x);
+      return s.addr === srv.addr && Number(s.port) === Number(srv.port);
+    });
+    const remote =
+      ["tcp", "udp"].includes(p.proxy.type) && p.proxy.remotePort
+        ? same.filter(
+            (x) =>
+              x.proxy.type === p.proxy.type &&
+              Number(x.proxy.remotePort) === Number(p.proxy.remotePort),
+          )
+        : [];
+    const names = same.filter((x) => !!x.proxy.name && x.proxy.name === p.proxy.name);
+    return { remote, names };
+  }
+
+  // ───────────────────────── 一键连通性诊断 ─────────────────────────
+  async function diagnose(id: string): Promise<DiagnosisReport> {
+    const p = projects.value.find((x) => x.id === id);
+    if (!p) throw new Error("项目不存在");
+    const srv = serverOf(p);
+    const steps: DiagnosisStep[] = [];
+    const add = (key: string, ok: boolean, detail: string, ms?: number) =>
+      steps.push({ key, ok, detail, ms });
+
+    // 1 配置语法：走和启动完全相同的生成逻辑
+    try {
+      const toml = await projectTomlText(p);
+      await invoke("toml_validate", { text: toml });
+      add("config", true, "配置语法正确");
+    } catch (e) {
+      add("config", false, String(e).replace(/^Error:\s*/, ""));
+    }
+
+    // 2 服务器地址
+    const isIp = /^\d{1,3}(\.\d{1,3}){3}$/.test(srv.addr) || srv.addr.includes(":");
+    if (!srv.addr) {
+      add("dns", false, "服务器地址为空");
+    } else if (isIp) {
+      add("dns", true, "服务器地址是 IP，跳过域名解析");
+    } else {
+      try {
+        const r = await invoke<DnsResult>("dns_resolve", { host: srv.addr });
+        add(
+          "dns",
+          r.ok,
+          r.addrs.length ? `${r.detail}：${r.addrs.slice(0, 4).join("、")}` : r.detail,
+          r.ms,
+        );
+      } catch (e) {
+        add("dns", false, String(e).replace(/^Error:\s*/, ""));
+      }
+    }
+
+    // 3 服务器端口可达
+    try {
+      const r = await invoke<TcpProbe>("tcp_probe", {
+        host: srv.addr,
+        port: srv.port,
+        timeoutMs: 5000,
+      });
+      add("server", r.ok, r.detail, r.ms);
+    } catch (e) {
+      add("server", false, String(e).replace(/^Error:\s*/, ""));
+    }
+
+    // 4 TLS 握手（只有启用了才测）
+    if (srv.tls) {
+      try {
+        const r = await invoke<TlsProbe>("tls_probe", {
+          host: srv.addr,
+          port: srv.port,
+          timeoutMs: 6000,
+        });
+        add("tls", r.ok, r.detail, r.ms);
+      } catch (e) {
+        add("tls", false, String(e).replace(/^Error:\s*/, ""));
+      }
+    } else {
+      add("tls", true, "未启用 TLS（transport.tls.enable = false）");
+    }
+
+    // 5 token
+    if (srv.authMethod === "none") {
+      add("token", true, "未启用 token 校验");
+    } else {
+      add(
+        "token",
+        !!srv.token.trim(),
+        srv.token.trim() ? "已填写 token" : "启用了 token 校验但没有填写 token",
+      );
+    }
+
+    // 6 本地目标端口
+    try {
+      const r = await invoke<TcpProbe>("tcp_probe", {
+        host: p.proxy.localIP || "127.0.0.1",
+        port: p.proxy.localPort,
+        timeoutMs: 2000,
+      });
+      add("local", r.ok, r.detail, r.ms);
+    } catch (e) {
+      add("local", false, String(e).replace(/^Error:\s*/, ""));
+    }
+
+    // 7 公网端口 / 代理名冲突
+    const conf = conflictsFor(p);
+    const conflictParts = [
+      conf.remote.length ? `公网端口与「${conf.remote.map((x) => x.name).join("、")}」重复` : "",
+      conf.names.length ? `代理名与「${conf.names.map((x) => x.name).join("、")}」重复` : "",
+    ].filter(Boolean);
+    add("conflict", conflictParts.length === 0, conflictParts.join("；") || "没有端口 / 代理名冲突");
+
+    // 8 当前隧道
+    add(
+      "tunnel",
+      !!tunnelOk.value[id],
+      tunnelOk.value[id]
+        ? "frpc 已连上服务器"
+        : p.state === "running"
+          ? "进程在跑，但还没连上服务器"
+          : "项目未运行",
+    );
+
+    return { ok: steps.every((s) => s.ok), steps };
+  }
+
+  // ───────────────────────── 日志：清空 / 导出 ─────────────────────────
+  async function clearProjectLog(id: string): Promise<void> {
+    projectLogs.value[id] = [];
+    if (inTauri()) await invoke("project_clear_log", { id }).catch(() => undefined);
+  }
+
+  async function projectLogText(id: string): Promise<string> {
+    if (inTauri()) {
+      try {
+        return await invoke<string>("project_log_text", { id });
+      } catch {
+        /* 回退到内存日志 */
+      }
+    }
+    return projectLogs.value[id]?.join("\n") ?? "";
+  }
+
+  async function writeTextFile(path: string, content: string): Promise<void> {
+    await invoke("config_write_file", { path, content });
+  }
+
+  // ───────────────────────── 配置备份 / 原始 TOML ─────────────────────────
+  async function listBackups(id: string): Promise<BackupFile[]> {
+    if (!inTauri()) return [];
+    try {
+      return await invoke<BackupFile[]>("backup_list", { id });
+    } catch {
+      return [];
+    }
+  }
+
+  async function readBackup(id: string, file: string): Promise<string> {
+    return invoke<string>("backup_read", { id, file });
+  }
+
+  async function saveRawToml(id: string, text: string): Promise<void> {
+    const p = projects.value.find((x) => x.id === id);
+    if (!p) return;
+    const body = text.trim();
+    if (!body) throw new Error("内容为空");
+    await invoke("toml_validate", { text: body });
+    p.tomlOverride = body + "\n";
+    p.updatedAt = nowText();
+    persist();
+  }
+
+  /** 把外部导入的项目收编：改用本机 frp 版本，配置直接沿用导入的 toml */
+  async function adoptImportedProject(id: string, version: string): Promise<void> {
+    const p = projects.value.find((x) => x.id === id);
+    if (!p) throw new Error("项目不存在");
+    p.imported = false;
+    p.version = version;
+    p.updatedAt = nowText();
+    clearProjectError(id);
+    try {
+      await invoke("project_write_toml", { id, toml: await projectTomlText(p) });
+    } catch (e) {
+      // 写盘失败不影响标记转换，启动时还会再写一次；只在控制台留痕便于排查
+      console.warn("[adopt] 写入 frpc.toml 失败：", e);
+    }
+    persist();
+  }
+
+  function resetTomlOverride(id: string): void {
+    const p = projects.value.find((x) => x.id === id);
+    if (!p) return;
+    p.tomlOverride = undefined;
+    p.updatedAt = nowText();
+    persist();
+  }
+
+  // ───────────────────────── 设置：通知 / frps 面板 / 窗口 ─────────────────────────
+  function updateNotify(next: Partial<NotifySettings>) {
+    notify.value = { ...notify.value, ...next };
+    persist();
+  }
+
+  function updateFrpsPanel(next: Partial<FrpsPanel>) {
+    frpsPanel.value = { ...frpsPanel.value, ...next };
+    persist();
+  }
+
+  function setWindowState(next: WindowState | null) {
+    windowState.value = next;
+    persist();
   }
 
   return {
@@ -1307,6 +2046,10 @@ export const useAppStore = defineStore("app", () => {
     updatePaths,
     setDefaultVersion,
     versionUsage,
+    projectVersionRefs,
+    importedVersionRefs,
+    importedVersions,
+    versionOptions,
     installVersion,
     removeVersion,
     refreshLocalVersions,
@@ -1330,6 +2073,30 @@ export const useAppStore = defineStore("app", () => {
     stopPolling,
     pollOnce,
     loadProjectLogs,
+    projectErrors,
+    traffic,
+    notify,
+    frpsPanel,
+    windowState,
+    saveBackup,
+    renameProject,
+    duplicateProject,
+    exportProjectText,
+    importProjectText,
+    checkLocalPort,
+    conflictsFor,
+    diagnose,
+    clearProjectLog,
+    projectLogText,
+    writeTextFile,
+    listBackups,
+    readBackup,
+    saveRawToml,
+    resetTomlOverride,
+    adoptImportedProject,
+    updateNotify,
+    updateFrpsPanel,
+    setWindowState,
     onboarded,
     guideOpen,
     settingsOpen,

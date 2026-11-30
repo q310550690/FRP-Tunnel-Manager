@@ -12,6 +12,9 @@ use tauri::{AppHandle, Emitter, State};
 use std::os::windows::process::CommandExt;
 
 const MAX_LOG: usize = 800;
+/// 单个 frpc.log 超过这个大小就轮转，最多保留 3 个历史文件
+const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
+const LOG_KEEP: usize = 3;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub struct Entry {
@@ -64,6 +67,31 @@ fn strip_ansi(s: &str) -> String {
     out
 }
 
+fn open_log(path: Option<&std::path::Path>) -> Option<std::fs::File> {
+    let p = path?;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(p)
+        .ok()
+}
+
+/// 把 frpc.log 轮转成 frpc.log.1 → .2 → .3，超出的删掉
+fn rotate_log(path: &std::path::Path) {
+    for i in (1..=LOG_KEEP).rev() {
+        let from = if i == 1 {
+            path.to_path_buf()
+        } else {
+            path.with_extension(format!("log.{}", i - 1))
+        };
+        let to = path.with_extension(format!("log.{i}"));
+        if from.exists() {
+            let _ = std::fs::remove_file(&to);
+            let _ = std::fs::rename(&from, &to);
+        }
+    }
+}
+
 fn read_into_log(
     app: AppHandle,
     id: String,
@@ -73,18 +101,25 @@ fn read_into_log(
 ) {
     std::thread::spawn(move || {
         use std::io::Write;
-        let mut file = log_path.and_then(|p| {
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(p)
-                .ok()
-        });
+        let mut file = open_log(log_path.as_deref());
+        let mut written: u64 = 0;
         let reader = BufReader::new(stream);
         for line in reader.lines().map_while(Result::ok) {
             let line = strip_ansi(&line);
+            let mut full = false;
             if let Some(f) = file.as_mut() {
                 let _ = writeln!(f, "{line}");
+                written += line.len() as u64 + 1;
+                full = written >= MAX_LOG_BYTES;
+            }
+            if full {
+                // 先关掉句柄再改名，Windows 上占用中的文件无法 rename
+                drop(file.take());
+                if let Some(p) = log_path.as_deref() {
+                    rotate_log(p);
+                }
+                file = open_log(log_path.as_deref());
+                written = 0;
             }
             {
                 let mut l = log.lock().unwrap();
@@ -127,6 +162,37 @@ pub fn project_read_log(id: String) -> Result<Vec<String>, String> {
     let lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
     let start = lines.len().saturating_sub(200);
     Ok(lines[start..].to_vec())
+}
+
+/// 清空某个项目的日志：文件截断 + 内存缓冲清空
+#[tauri::command]
+pub fn project_clear_log(id: String, state: State<'_, Procs>) -> Result<(), String> {
+    let id = paths::safe_id(&id)?;
+    if let Some(e) = state.0.lock().unwrap().get(&id) {
+        e.log.lock().unwrap().clear();
+    }
+    let p = paths::project_log(&id)?;
+    if p.exists() {
+        std::fs::write(&p, b"").map_err(|e| format!("清空日志失败：{e}"))?;
+    }
+    Ok(())
+}
+
+/// 读取完整日志文本（导出日志用，最多 8MB）
+#[tauri::command]
+pub fn project_log_text(id: String) -> Result<String, String> {
+    let id = paths::safe_id(&id)?;
+    let p = paths::project_log(&id)?;
+    if !p.exists() {
+        return Ok(String::new());
+    }
+    let meta = std::fs::metadata(&p).map_err(|e| format!("读取日志失败：{e}"))?;
+    if meta.len() > 8 * 1024 * 1024 {
+        let bytes = std::fs::read(&p).map_err(|e| format!("读取日志失败：{e}"))?;
+        let start = bytes.len().saturating_sub(8 * 1024 * 1024);
+        return Ok(String::from_utf8_lossy(&bytes[start..]).into_owned());
+    }
+    std::fs::read_to_string(&p).map_err(|e| format!("读取日志失败：{e}"))
 }
 
 /// 删除项目目录（frpc.toml 与日志）；进程若还在跑先停掉
@@ -191,9 +257,6 @@ pub fn proc_start(
     let pid = child.id();
     let log: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
     let log_path = paths::project_log(&id).ok();
-    if let Some(lp) = &log_path {
-        let _ = std::fs::write(lp, b"");
-    }
     if let Some(out) = child.stdout.take() {
         read_into_log(app.clone(), id.clone(), out, log.clone(), log_path.clone());
     }

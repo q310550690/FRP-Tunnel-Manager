@@ -8,6 +8,7 @@ import StatusBar from "@/components/StatusBar.vue";
 import NewProjectDialog from "@/components/NewProjectDialog.vue";
 import SettingsDialog from "@/components/SettingsDialog.vue";
 import OnboardingGuide from "@/components/OnboardingGuide.vue";
+import TomlScanDialog from "@/components/TomlScanDialog.vue";
 import { elementLocale } from "@/i18n";
 
 const store = useAppStore();
@@ -46,6 +47,8 @@ async function saveWindow() {
       store.setWindowState({ ...prev, maximized: true });
       return;
     }
+    // 最小化/隐藏时窗口会挪到 -32000 或缩成极小尺寸，别把这种状态写进配置
+    if (size.width < 800 || size.height < 500 || pos.x < -10000 || pos.y < -10000) return;
     store.setWindowState({ x: pos.x, y: pos.y, w: size.width, h: size.height, maximized: max });
   } catch {
     /* 非桌面环境或窗口 API 不可用时忽略 */
@@ -117,6 +120,7 @@ function refresh() {
       />
       <NewProjectDialog v-model="showNew" />
       <SettingsDialog v-model="store.settingsOpen" :focus="store.settingsFocus" />
+      <TomlScanDialog />
     </div>
   </el-config-provider>
 </template>

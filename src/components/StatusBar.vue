@@ -458,18 +458,8 @@ function stamp() {
     </span>
     <span class="sep" />
     <span class="item">
-      <AppIcon name="folder" :size="11" />
-      <span class="mono">./projects</span>
-    </span>
-    <span class="sep" />
-    <span class="item">
       <span class="label">{{ $t("全局默认 FRP 版本") }}</span>
       <span class="mono">{{ store.defaultVersion || (store.hasInstalledFrp ? $t("未设置") : $t("未安装")) }}</span>
-    </span>
-    <span class="sep" />
-    <span class="item">
-      <span class="label">{{ $t("配置") }}</span>
-      <span class="mono">config/store.json</span>
     </span>
 
     <span class="flex" />
@@ -656,4 +646,5 @@ function stamp() {
     transform: rotate(360deg);
   }
 }
+
 </style>

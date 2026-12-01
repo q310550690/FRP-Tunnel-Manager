@@ -175,6 +175,85 @@ pub fn update_file_size(path: String) -> u64 {
         .unwrap_or(0)
 }
 
+/// 升级前的便携数据快照目录（系统临时目录，不在程序目录内）。
+fn upgrade_backup_dir() -> PathBuf {
+    std::env::temp_dir().join("frptm-upgrade-backup")
+}
+
+/// 递归复制目录，跳过 `skip_names` 里的子项。
+fn copy_tree(src: &std::path::Path, dst: &std::path::Path, skip_names: &[&str]) {
+    if !src.is_dir() {
+        return;
+    }
+    if fs::create_dir_all(dst).is_err() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(src) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if skip_names.iter().any(|s| *s == name_str) {
+            continue;
+        }
+        let path = entry.path();
+        let target = dst.join(&name);
+        if path.is_dir() {
+            copy_tree(&path, &target, skip_names);
+        } else {
+            let _ = fs::copy(&path, &target);
+        }
+    }
+}
+
+/// 启动安装包之前，把便携数据（config 与 projects）快照到临时目录。
+///
+/// NSIS 升级页默认勾选「先卸载再安装」，旧版卸载器会连同程序目录里的
+/// config / projects 一起删除；快照让新版启动时还能把数据还原回来。
+pub fn backup_before_upgrade() {
+    let Ok(base) = crate::paths::base_dir() else {
+        return;
+    };
+    let dst = upgrade_backup_dir();
+    let _ = fs::remove_dir_all(&dst);
+    if fs::create_dir_all(&dst).is_err() {
+        return;
+    }
+    copy_tree(&base.join("config"), &dst.join("config"), &["updates"]);
+    copy_tree(&base.join("projects"), &dst.join("projects"), &[]);
+}
+
+/// 启动时还原上次升级留下的快照：仅当程序目录里已经没有 store.json
+/// （说明升级过程把数据清掉了）时才还原，避免覆盖用户正在使用的数据。
+pub fn restore_after_upgrade() -> bool {
+    let (Ok(_base), Ok(config_dir), Ok(projects_dir)) = (
+        crate::paths::base_dir(),
+        crate::paths::config_dir(),
+        crate::paths::projects_dir(),
+    ) else {
+        return false;
+    };
+    let src = upgrade_backup_dir();
+    let backup_store = src.join("config").join("store.json");
+    if !backup_store.is_file() {
+        return false;
+    }
+    let target_store = config_dir.join("store.json");
+    if target_store.is_file() {
+        // 数据还在，说明升级没有清空目录，快照可以直接丢弃。
+        let _ = fs::remove_dir_all(&src);
+        return false;
+    }
+    let _ = fs::create_dir_all(&config_dir);
+    if fs::copy(&backup_store, &target_store).is_err() {
+        return false;
+    }
+    copy_tree(&src.join("projects"), &projects_dir, &[]);
+    let _ = fs::remove_dir_all(&src);
+    true
+}
+
 /// 启动安装包。Windows 下会先等安装程序完成 UAC 初始化，再退出当前应用；
 /// macOS / Linux 则用系统默认方式打开安装包，应用保持运行。
 #[tauri::command]
@@ -185,10 +264,15 @@ pub fn update_install(app: tauri::AppHandle, path: String) -> Result<String, Str
     }
     #[cfg(windows)]
     {
+        // 先把便携数据快照到临时目录，防止安装程序顺手把 config / projects 清空。
+        backup_before_upgrade();
         let mut cmd = std::process::Command::new(&path);
         if let Some(parent) = path.parent() {
             cmd.current_dir(parent);
         }
+        // /UPDATE：跳过「先卸载旧版本」，直接覆盖文件（关键，否则旧版卸载器会删掉数据）；
+        // /S：静默安装；/R：装完自动重新启动应用。
+        cmd.args(["/S", "/UPDATE", "/R"]);
         cmd.spawn().map_err(|e| format!("启动安装程序失败：{e}"))?;
         let handle = app.clone();
         std::thread::spawn(move || {

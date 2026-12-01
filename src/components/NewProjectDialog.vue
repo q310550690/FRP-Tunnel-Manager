@@ -22,6 +22,11 @@ function close() {
   picked.value = null;
 }
 
+function scanLocal() {
+  close();
+  store.openTomlScan();
+}
+
 function create() {
   if (!picked.value) return;
   const t = TEMPLATES.find((x) => x.key === picked.value);
@@ -155,6 +160,9 @@ async function importProject() {
         <span class="hint">{{ picked ? $t("已选择模板") : $t("请选择一个模板") }}</span>
         <div class="btns">
           <button class="btn" @click="close">{{ $t("取消") }}</button>
+          <button class="btn" @click="scanLocal">
+            <AppIcon name="search" :size="12" />{{ $t("扫描本机") }}
+          </button>
           <button class="btn" :disabled="importing" @click="importProject">
             <AppIcon name="up" :size="12" />{{ importing ? $t("导入中…") : $t("导入项目") }}
           </button>

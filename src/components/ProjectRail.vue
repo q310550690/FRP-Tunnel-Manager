@@ -217,10 +217,10 @@ async function removeProject() {
   const name = p.proxy.name || p.name;
   // 外部导入的项目只是从列表移除，磁盘上的 frpc.toml / 日志属于外部文件，收编后才归本程序管理
   const message = p.imported
-    ? p.state === "running"
+    ? p.state === "running" || p.state === "waiting"
       ? t("删除「{name}」只是把它从列表移除，不会删除导入的 frpc.toml 与日志文件。项目正在运行，删除前会先停止。", { name })
       : t("删除「{name}」只是把它从列表移除，不会删除导入的 frpc.toml 与日志文件。", { name })
-    : p.state === "running"
+    : p.state === "running" || p.state === "waiting"
       ? t("删除「{name}」后，本地的 frpc.toml 与运行日志会一并删除，且无法恢复。项目正在运行，删除前会先停止。", { name })
       : t("删除「{name}」后，本地的 frpc.toml 与运行日志会一并删除，且无法恢复。", { name });
   try {
@@ -309,6 +309,10 @@ onBeforeUnmount(() => {
             <AppIcon name="plus" :size="11" />
             {{ $t("新建项目") }}
           </button>
+          <button class="btn sm" :title="$t('扫描本机已有 frpc.toml 并导入为项目')" @click="store.openTomlScan()">
+            <AppIcon name="search" :size="11" />
+            {{ $t("扫描 TOML") }}
+          </button>
           <button class="btn sm" @click="emit('open-guide')">
             <AppIcon name="bolt" :size="11" />
             {{ $t("新手引导") }}
@@ -322,19 +326,23 @@ onBeforeUnmount(() => {
       <div v-if="menu" class="ctx-menu" :style="{ left: menu.x + 'px', top: menu.y + 'px' }" @mousedown.stop>
         <button
           class="ctx-item"
-          :disabled="menu.p.state === 'running' || menu.p.state === 'starting'"
+          :disabled="menu.p.state === 'running' || menu.p.state === 'starting' || menu.p.state === 'waiting'"
           @click="runAction('start')"
         >
           <AppIcon name="play" :size="13" />{{ $t("启动") }}
         </button>
         <button
           class="ctx-item"
-          :disabled="menu.p.state !== 'running' && menu.p.state !== 'starting'"
+          :disabled="menu.p.state !== 'running' && menu.p.state !== 'starting' && menu.p.state !== 'waiting'"
           @click="runAction('stop')"
         >
           <AppIcon name="stop" :size="13" />{{ $t("停止") }}
         </button>
-        <button class="ctx-item" :disabled="menu.p.state !== 'running'" @click="runAction('restart')">
+        <button
+          class="ctx-item"
+          :disabled="menu.p.state !== 'running' && menu.p.state !== 'waiting'"
+          @click="runAction('restart')"
+        >
           <AppIcon name="restart" :size="13" />{{ $t("重启") }}
         </button>
         <div class="ctx-sep" />
@@ -349,7 +357,7 @@ onBeforeUnmount(() => {
         </button>
         <div class="ctx-sep" />
         <button class="ctx-item" @click="openProjectDir">
-          <AppIcon name="folder" :size="13" />{{ $t("打开项目目录") }}
+          <AppIcon name="folder" :size="13" />{{ $t("在资源管理器中打开") }}
         </button>
         <button class="ctx-item" @click="viewLog">
           <AppIcon name="terminal" :size="13" />{{ $t("查看日志") }}

@@ -30,6 +30,7 @@ declare module 'vue' {
     ProjectRail: typeof import('./components/ProjectRail.vue')['default']
     SettingsDialog: typeof import('./components/SettingsDialog.vue')['default']
     StatusBar: typeof import('./components/StatusBar.vue')['default']
+    TomlScanDialog: typeof import('./components/TomlScanDialog.vue')['default']
     TopBar: typeof import('./components/TopBar.vue')['default']
   }
 }

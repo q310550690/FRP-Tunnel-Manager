@@ -2,7 +2,7 @@
 import { computed, nextTick, reactive, ref, watch } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { invoke } from "@tauri-apps/api/core";
-import { useAppStore, type ExternalFrp, type ServerConfig, type SettingsFocus } from "@/stores/app";
+import { useAppStore, type ServerConfig, type SettingsFocus } from "@/stores/app";
 import type { FrpsPanel, NotifySettings } from "@/types";
 import { buildFrpsToml, type FrpsOptions } from "@/utils/toml";
 import { LOCALES, locale, t } from "@/i18n";
@@ -27,7 +27,7 @@ watch(mirrorDraft, (v) => {
   store.updateNetwork({ ...store.network, mirror: v });
 });
 const picked = ref(false);
-const pickingFrpc = ref(false);
+const importingPkg = ref(false);
 const backupBusy = ref(false);
 
 /* 断线通知 / frps 面板：与服务器设置一样即时保存 */
@@ -236,44 +236,14 @@ async function pickPath(kind: "dir" | "file") {
   }
 }
 
-function alreadyInRepo(item: ExternalFrp) {
-  return store.versionList.some((v) => v.version === item.version && v.installed);
-}
-
-async function takeOver(item: ExternalFrp) {
-  try {
-    await ElMessageBox.confirm(
-      t(
-        "将 {path} 复制到程序目录 versions/{version}/，之后就能和内置版本一样启动项目、安装服务。原文件不会被修改。",
-        { path: item.path, version: item.version },
-      ),
-      t("接管外部 frp"),
-      { confirmButtonText: t("接管"), cancelButtonText: t("取消") },
-    );
-  } catch {
-    return;
-  }
-  const r = await store.takeOverExternal(item);
-  if (r.ok) {
-    ElMessage({ message: t("已接管 frp {version}", { version: item.version }), type: "success", duration: 1800 });
-  } else {
-    ElMessage({
-      message: t("接管失败：{reason}", { reason: r.reason ?? "" }),
-      type: "error",
-      duration: 8000,
-      showClose: true,
-    });
-  }
-}
-
 function reopenGuide() {
   close();
   store.openGuide();
 }
 
-/** 自动扫描找不到时，手动指定一个 frpc[.exe]：先只读探测版本，确认后再复制进版本库 */
-async function pickFrpcFile() {
-  if (pickingFrpc.value) return;
+/** 导入离线包：选一个本机 frpc，复制进版本库（等同安装）；同目录 frpc.toml 按新建项目流程导入 */
+async function importPackage() {
+  if (importingPkg.value) return;
   if (!inTauri) {
     ElMessage({
       message: t("浏览器预览无法读取本机文件，请在桌面应用中选择"),
@@ -282,7 +252,7 @@ async function pickFrpcFile() {
     });
     return;
   }
-  pickingFrpc.value = true;
+  importingPkg.value = true;
   try {
     const { open } = await import("@tauri-apps/plugin-dialog");
     const selected = await open({
@@ -296,27 +266,28 @@ async function pickFrpcFile() {
     });
     if (typeof selected !== "string" || !selected) return;
 
-    const r = await store.probeExternalFile(selected);
-    if (!r.ok || !r.item) {
+    const r = await store.importOfflinePackage(selected);
+    if (!r.ok) {
       ElMessage({
-        message: t("读取失败：{reason}", { reason: r.reason ?? t("未知错误") }),
+        message: t("导入失败：{reason}", { reason: r.reason ?? t("未知错误") }),
         type: "error",
         duration: 8000,
         showClose: true,
       });
       return;
     }
-    if (alreadyInRepo(r.item)) {
+    ElMessage({
+      message: t("已导入 frp {version}", { version: r.version ?? "" }),
+      type: "success",
+      duration: 2400,
+    });
+    if (r.projects) {
       ElMessage({
-        message: t("frp {version} 已经在版本库里了，可在上面的列表里设为默认", {
-          version: r.item.version,
-        }),
-        type: "info",
-        duration: 3000,
+        message: t("已同时导入 {count} 个项目", { count: r.projects }),
+        type: "success",
+        duration: 2600,
       });
-      return;
     }
-    await takeOver(r.item);
   } catch (e) {
     ElMessage({
       message: t("选择文件失败：{error}", { error: String(e) }),
@@ -325,7 +296,7 @@ async function pickFrpcFile() {
       showClose: true,
     });
   } finally {
-    pickingFrpc.value = false;
+    importingPkg.value = false;
   }
 }
 
@@ -424,7 +395,9 @@ async function importConfig() {
       return;
     }
 
-    const running = store.projects.filter((p) => p.state === "running" || p.state === "starting");
+    const running = store.projects.filter(
+      (p) => p.state === "running" || p.state === "starting" || p.state === "waiting",
+    );
     const names = parsed.names?.length
       ? t("（包含：{names}）", { names: parsed.names.join("、") })
       : "";
@@ -571,34 +544,15 @@ async function importConfig() {
           </el-scrollbar>
 
           <div class="sub-head">
-            <span class="label">{{ $t("外部安装") }}</span>
-            <span class="hint">{{ $t("扫描或手动指定本机已有的 frpc") }}</span>
+            <span class="label">{{ $t("导入离线包") }}</span>
+            <span class="hint">{{ $t("选择一个本机 frpc 复制进版本库，等同在线安装；同目录若有 frpc.toml 会一并导入为项目。") }}</span>
             <span class="spacer" />
-            <button class="btn sm" :disabled="pickingFrpc" @click="pickFrpcFile">
-              <AppIcon name="file" :size="11" />{{ pickingFrpc ? $t("读取中…") : $t("选择 frpc…") }}
-            </button>
-            <button class="btn sm" :disabled="store.externalScanning" @click="store.scanExternal()">
-              <AppIcon name="refresh" :size="11" :class="{ spin: store.externalScanning }" />
-              {{ $t("重新扫描") }}
+            <button class="btn sm" :disabled="importingPkg" @click="importPackage">
+              <AppIcon name="file" :size="11" />{{ importingPkg ? $t("导入中…") : $t("导入 frpc…") }}
             </button>
           </div>
-          <div v-if="!inTauri" class="ext-note hint">
-            {{ $t("浏览器预览无法扫描本机；桌面版会检查 PATH 与常见安装目录。") }}
-          </div>
-          <div v-else-if="store.externalScanning && !store.externalScanned" class="ext-note hint">
-            {{ $t("正在扫描 PATH 与常见安装目录…") }}
-          </div>
-          <div v-else-if="store.externalVersions.length === 0" class="ext-note hint">
-            {{ store.externalScanned ? $t("没有检测到外部安装的 frpc。") : $t("尚未扫描。") }}
-          </div>
-          <div v-for="e in store.externalVersions" :key="e.path" class="ext-row">
-            <span class="tag on mono">{{ $t("外部") }}</span>
-            <span class="mono ver">{{ e.version }}</span>
-            <span class="mono ext-path" :title="e.path">{{ e.path }}</span>
-            <span class="tag">{{ e.source }}</span>
-            <span class="spacer" />
-            <span v-if="alreadyInRepo(e)" class="hint">{{ $t("已在版本库") }}</span>
-            <button v-else class="btn sm" @click="takeOver(e)">{{ $t("接管") }}</button>
+          <div class="ext-note hint">
+            {{ $t("导入后无需再手动下载该版本；版本会出现在上面的列表里，可直接设为默认。") }}
           </div>
         </div>
 

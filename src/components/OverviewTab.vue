@@ -264,6 +264,14 @@ async function runDiag() {
       {{ $t("最近一次失败：") }}<span class="mono err-text">{{ errorText }}</span>
       <button class="btn sm err-link" @click="store.select(p.id)">{{ $t("查看日志") }}</button>
     </div>
+    <div v-else-if="p.state === 'waiting'" class="warn-strip">
+      <AppIcon name="warn" :size="14" />
+      {{
+        $t("frpc 已连上服务器，但本机 {addr} 还没有服务在监听，外部现在访问不到。", {
+          addr: `${p.proxy.localIP}:${p.proxy.localPort}`,
+        })
+      }}
+    </div>
     <div v-else class="ok-strip">
       <AppIcon name="shield" :size="14" />
       {{ bottomHint }}
@@ -502,6 +510,7 @@ async function runDiag() {
 }
 
 .ok-strip,
+.warn-strip,
 .err-strip {
   display: flex;
   align-items: center;
@@ -514,6 +523,11 @@ async function runDiag() {
 .ok-strip {
   border-color: var(--accent-line);
   background: var(--accent-soft);
+}
+.warn-strip {
+  border-color: color-mix(in srgb, var(--amber) 45%, transparent);
+  background: var(--amber-soft);
+  color: var(--text);
 }
 .err-strip {
   border-color: var(--red-line);

@@ -35,7 +35,12 @@ watch(
 
 const iconName = computed<IconName>(() => (p.value?.icon as IconName) ?? "file");
 const installed = computed(() => !!p.value && p.value.serviceInstalled === true);
-const running = computed(() => p.value?.state === "running" || p.value?.state === "starting");
+const running = computed(
+  () =>
+    p.value?.state === "running" ||
+    p.value?.state === "starting" ||
+    p.value?.state === "waiting",
+);
 
 async function run(fn: () => Promise<void>, ok: string) {
   if (busy.value) return;
@@ -186,6 +191,12 @@ async function needFrp(version: string) {
           $t("外部导入")
         }}</span>
         <span
+          v-if="store.externalRun[p.id]"
+          class="tag"
+          :title="$t('由本机其它 frpc 进程运行，本程序无法停止它')"
+          >{{ $t("外部进程") }}</span
+        >
+        <span
           v-if="installed"
           class="tag on"
           :title="$t('由{kind}托管运行', { kind: store.platformInfo.serviceKind })"
@@ -193,11 +204,21 @@ async function needFrp(version: string) {
         >
       </div>
       <div class="actions">
-        <button class="btn" :disabled="busy || installed" @click="toggle">
+        <button
+          class="btn"
+          :disabled="busy || installed || !!store.externalRun[p.id]"
+          :title="store.externalRun[p.id] ? $t('由本机其它 frpc 进程运行，本程序无法停止它') : undefined"
+          @click="toggle"
+        >
           <AppIcon :name="running ? 'stop' : 'play'" :size="13" />
           {{ running ? $t("停止") : $t("启动") }}
         </button>
-        <button class="btn" :disabled="busy || installed" @click="restart">
+        <button
+          class="btn"
+          :disabled="busy || installed || !!store.externalRun[p.id]"
+          :title="store.externalRun[p.id] ? $t('由本机其它 frpc 进程运行，本程序无法停止它') : undefined"
+          @click="restart"
+        >
           <AppIcon name="restart" :size="13" />
           {{ $t("重启") }}
         </button>
@@ -265,6 +286,10 @@ async function needFrp(version: string) {
         <button class="btn" @click="emit('open-guide')">
           <AppIcon name="bolt" :size="12" />
           {{ $t("新手引导") }}
+        </button>
+        <button class="btn" :title="$t('扫描本机已有 frpc.toml 并导入为项目')" @click="store.openTomlScan()">
+          <AppIcon name="search" :size="12" />
+          {{ $t("扫描本机 TOML") }}
         </button>
       </div>
     </div>

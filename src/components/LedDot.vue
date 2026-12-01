@@ -11,6 +11,7 @@ const color = computed(() => {
   switch (props.state) {
     case "running":
       return "var(--accent)";
+    case "waiting":
     case "starting":
     case "stopping":
       return "var(--amber)";

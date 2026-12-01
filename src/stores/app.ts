@@ -6,6 +6,7 @@ import type {
   DiagnosisReport,
   DiagnosisStep,
   DnsResult,
+  ExternalFrpc,
   FrpVersion,
   FrpsPanel,
   ImportedFrpc,
@@ -20,6 +21,9 @@ import type {
   TrafficState,
   TransportConfig,
   WindowState,
+  PathsInfo,
+  ImportedPackage,
+  TomlCandidate,
 } from "@/types";
 import { templateByKey } from "@/types";
 import { PROJECT_COLORS, TEMPLATE_ICONS } from "@/icons";
@@ -176,6 +180,11 @@ export const useAppStore = defineStore("app", () => {
     proxyUrl: "http://127.0.0.1:7890",
     mirror: "https://gh-proxy.com/",
   });
+  const pathsInfo = ref<PathsInfo | null>(null);
+  const tomlScanOpen = ref(false);
+  const tomlScanning = ref(false);
+  const tomlCandidates = ref<TomlCandidate[]>([]);
+  const tomlImporting = ref(false);
   const paths = ref<AppPaths>({
     projects: "./projects",
     config: "./config/app.json",
@@ -252,6 +261,12 @@ export const useAppStore = defineStore("app", () => {
   /** 运行时状态（不落盘） */
   const projectLogs = ref<Record<string, string[]>>({});
   const tunnelOk = ref<Record<string, boolean>>({});
+  /** 本机代理目标是否已经能连上（waiting 中间态的依据），随轮询节流刷新 */
+  const localReady = ref<Record<string, boolean>>({});
+  const localCheckAt: Record<string, number> = {};
+  /** 外部导入的项目，如果跑的 frpc 不归本程序管，标记在这里 */
+  const externalRun = ref<Record<string, boolean>>({});
+  const externalFrpc = ref<ExternalFrpc[]>([]);
   /** 最近一次真实错误（启动失败、进程异常退出），不是写死的文案 */
   const projectErrors = ref<Record<string, string>>({});
   /** 连接延迟 / 流量采样（不落盘） */
@@ -369,7 +384,8 @@ export const useAppStore = defineStore("app", () => {
     void listen<{ id: string }>("frpc-exit", (e) => {
       const id = e.payload.id;
       const p = projects.value.find((x) => x.id === id);
-      const wasRunning = !!p && (p.state === "running" || p.state === "starting");
+      const wasRunning =
+        !!p && (p.state === "running" || p.state === "starting" || p.state === "waiting");
       if (p && p.state !== "stopped") {
         const err = lastErrorLine(projectLogs.value[id]);
         if (err) projectErrors.value[id] = err;
@@ -707,7 +723,8 @@ export const useAppStore = defineStore("app", () => {
   const counts = computed(() => {
     const base = { running: 0, stopped: 0, error: 0, total: projects.value.length };
     for (const p of projects.value) {
-      if (p.state === "running" || p.state === "starting") base.running++;
+      if (p.state === "running" || p.state === "starting" || p.state === "waiting")
+        base.running++;
       else if (p.state === "error") base.error++;
       else base.stopped++;
     }
@@ -718,7 +735,9 @@ export const useAppStore = defineStore("app", () => {
   const filtered = computed<Project[]>(() => {
     let list = projects.value;
     if (filter.value === "running")
-      list = list.filter((p) => p.state === "running" || p.state === "starting");
+      list = list.filter(
+        (p) => p.state === "running" || p.state === "starting" || p.state === "waiting",
+      );
     else if (filter.value === "error") list = list.filter((p) => p.state === "error");
     else if (filter.value === "stopped")
       list = list.filter((p) => p.state === "stopped" || p.state === "not-installed");
@@ -941,6 +960,9 @@ export const useAppStore = defineStore("app", () => {
         `该项目已安装为${platformInfo.value.serviceKind}，由服务托管运行；要改成手动启动请先「卸载服务」。`,
       );
     }
+    if (externalRun.value[id]) {
+      throw new Error(t("该项目已由外部 frpc 进程运行，如需由本程序接管，请先停止外部进程"));
+    }
     if (!p.version) p.version = defaultVersion.value || versions.value[0] || "";
     if (!isVersionInstalled(p.version)) {
       throw new Error(
@@ -959,7 +981,8 @@ export const useAppStore = defineStore("app", () => {
         version: p.version,
         toml,
       });
-      p.state = "running";
+      p.state = "starting";
+      // 下一轮轮询再细分：隧道通了且本机服务可达才是 running，否则 waiting
       p.pid = info.pid ?? undefined;
       p.uptime = t("刚刚");
       p.updatedAt = nowText();
@@ -975,12 +998,17 @@ export const useAppStore = defineStore("app", () => {
   async function stopProject(id: string): Promise<void> {
     const p = projects.value.find((x) => x.id === id);
     if (!p) return;
+    if (externalRun.value[id]) {
+      throw new Error(t("该项目由外部 frpc 进程运行，请到对应的服务或终端里停止它"));
+    }
     // 先标记停止，避免 frpc-exit 事件把手动停止误判成「断线」
     p.state = "stopped";
     p.pid = undefined;
     p.uptime = undefined;
     tunnelOk.value[id] = false;
     delete procPid.value[id];
+    delete localReady.value[id];
+    delete localCheckAt[id];
     delete traffic.value[id];
     if (inTauri()) {
       await invoke("proc_stop", { id }).catch(() => undefined);
@@ -1040,7 +1068,7 @@ export const useAppStore = defineStore("app", () => {
     if (p.serviceInstalled) {
       throw new Error("该项目已安装为服务，请先卸载服务再删除。");
     }
-    if (p.state === "running" || p.state === "starting") {
+    if (p.state === "running" || p.state === "starting" || p.state === "waiting") {
       await stopProject(id);
     }
     // 外部导入的项目只从本程序移除：磁盘上的 frpc.toml 与日志属于外部文件，不能删
@@ -1052,6 +1080,8 @@ export const useAppStore = defineStore("app", () => {
     delete tunnelOk.value[id];
     delete procPid.value[id];
     delete projectErrors.value[id];
+    delete localReady.value[id];
+    delete localCheckAt[id];
     delete traffic.value[id];
     if (selectedId.value === id) {
       const next = projects.value[Math.min(idx, projects.value.length - 1)];
@@ -1082,6 +1112,8 @@ export const useAppStore = defineStore("app", () => {
   /** 导入用户已有的 frpc.toml；一条代理生成一个项目，文件本身不改动 */
   async function importFrpcToml(
     path: string,
+    versionOverride?: string,
+    importedFlag = true,
   ): Promise<{ ok: boolean; reason?: string; count?: number; names?: string[]; warnings?: string[] }> {
     if (!inTauri()) return { ok: false, reason: "浏览器预览无法读取本机 frpc.toml" };
     let cfg: ImportedFrpc;
@@ -1107,7 +1139,7 @@ export const useAppStore = defineStore("app", () => {
     };
     const ownServer = sameServer(cfgServer, server.value) ? null : cfgServer;
     const ownTransport = sameTransport(cfgTransport, globalTransport.value) ? null : cfgTransport;
-    const version = defaultVersion.value || versions.value[0] || "";
+    const version = versionOverride || defaultVersion.value || versions.value[0] || "";
     const added: Project[] = [];
     const warnings: string[] = [];
 
@@ -1149,7 +1181,7 @@ export const useAppStore = defineStore("app", () => {
         proxy,
         serviceName: `FRP Tunnel · ${name}`,
         version,
-        imported: true,
+        imported: importedFlag,
         state: "stopped",
         updatedAt: "刚刚",
         server: ownServer ? { ...ownServer } : null,
@@ -1168,6 +1200,105 @@ export const useAppStore = defineStore("app", () => {
       names: added.map((p) => p.name),
       warnings,
     };
+  }
+
+  /** 数据目录绝对路径：启动后取一次，状态栏展示与「打开所在位置」用 */
+  async function loadPathsInfo(): Promise<void> {
+    if (!inTauri()) return;
+    try {
+      pathsInfo.value = await invoke<PathsInfo>("paths_info");
+    } catch (e) {
+      console.warn("读取数据目录失败：", e);
+    }
+  }
+
+  /** 导入离线包：把本机 frpc 复制进版本库（等同安装），同目录 frpc.toml 一并按新建项目流程导入 */
+  async function importOfflinePackage(
+    path: string,
+  ): Promise<{ ok: boolean; reason?: string; version?: string; projects?: number }> {
+    if (!inTauri()) return { ok: false, reason: "浏览器预览无法读取本机文件" };
+    let pkg: ImportedPackage;
+    try {
+      pkg = await invoke<ImportedPackage>("version_import_package", { path });
+    } catch (e) {
+      return { ok: false, reason: String(e) };
+    }
+    await refreshLocalVersions();
+    if (!defaultVersion.value) defaultVersion.value = pkg.version;
+    let count = 0;
+    if (pkg.toml) {
+      const r = await importFrpcToml(pkg.toml, pkg.version, false);
+      if (r.ok) count = r.count ?? 0;
+      else console.warn("连带导入 frpc.toml 失败：", r.reason);
+    }
+    persist();
+    return { ok: true, version: pkg.version, projects: count };
+  }
+
+  // ───────────────────────── 扫描本机 frpc.toml ─────────────────────────
+  function openTomlScan(): void {
+    tomlScanOpen.value = true;
+  }
+
+  function closeTomlScan(): void {
+    tomlScanOpen.value = false;
+  }
+
+  async function scanLocalToml(): Promise<void> {
+    if (!inTauri() || tomlScanning.value) return;
+    tomlScanning.value = true;
+    try {
+      tomlCandidates.value = await invoke<TomlCandidate[]>("scan_local_toml");
+    } catch (e) {
+      console.warn("扫描本机 frpc.toml 失败：", e);
+      tomlCandidates.value = [];
+    } finally {
+      tomlScanning.value = false;
+    }
+  }
+
+  /** 只扫描指定目录，把结果并入当前列表（弹窗里的「选择目录…」） */
+  async function scanTomlDir(dir: string): Promise<number> {
+    if (!inTauri()) return 0;
+    tomlScanning.value = true;
+    try {
+      const found = await invoke<TomlCandidate[]>("scan_toml_dir", { dir });
+      const seen = new Set(tomlCandidates.value.map((c) => c.path));
+      const merged = [...tomlCandidates.value];
+      for (const c of found) {
+        if (!seen.has(c.path)) {
+          seen.add(c.path);
+          merged.push(c);
+        }
+      }
+      merged.sort((a, b) => b.modified - a.modified);
+      tomlCandidates.value = merged;
+      return found.length;
+    } catch (e) {
+      console.warn("扫描目录失败：", e);
+      return 0;
+    } finally {
+      tomlScanning.value = false;
+    }
+  }
+
+  /** 把扫描到的 frpc.toml 逐个走「导入项目」流程 */
+  async function importTomlFiles(
+    paths: string[],
+  ): Promise<{ projects: number; failed: string[] }> {
+    tomlImporting.value = true;
+    let projects = 0;
+    const failed: string[] = [];
+    try {
+      for (const path of paths) {
+        const r = await importFrpcToml(path);
+        if (r.ok) projects += r.count ?? 0;
+        else failed.push(path);
+      }
+    } finally {
+      tomlImporting.value = false;
+    }
+    return { projects, failed };
   }
 
   // ───────────────────────── 配置导入 / 导出 ─────────────────────────
@@ -1382,7 +1513,11 @@ export const useAppStore = defineStore("app", () => {
     if (projects.value.some((p) => p.serviceInstalled)) {
       return { ok: false, reason: "当前有已安装为服务的项目，请先卸载服务再导入配置。" };
     }
-    if (projects.value.some((p) => p.state === "running" || p.state === "starting")) {
+    if (
+      projects.value.some(
+        (p) => p.state === "running" || p.state === "starting" || p.state === "waiting",
+      )
+    ) {
       return { ok: false, reason: "请先停止正在运行的项目，再导入配置。" };
     }
     projects.value = data.projects.map((p) => ({
@@ -1421,6 +1556,8 @@ export const useAppStore = defineStore("app", () => {
   /** frps 面板上次的累计流量，用于算实时速率 */
   const panelCache = new Map<string, { tin: number; tout: number; at: number }>();
   let pollBusy = false;
+  /** 外部进程扫描比较贵（要起一次 powershell），最多 8 秒一次 */
+  let externalScanAt = 0;
 
   function trafficOf(id: string): TrafficState {
     return (
@@ -1444,9 +1581,9 @@ export const useAppStore = defineStore("app", () => {
   }
 
   /** 读 frpc 的 admin API，判断隧道是否真的连上服务器 */
-  async function checkTunnel(p: Project): Promise<boolean> {
+  async function checkTunnelAt(p: Project, port: number): Promise<boolean> {
     try {
-      const raw = await invoke<string>("frpc_status", { port: adminPort(p.id) });
+      const raw = await invoke<string>("frpc_status", { port });
       let status = "";
       try {
         status = String((JSON.parse(raw) as { status?: string }).status ?? "");
@@ -1463,9 +1600,55 @@ export const useAppStore = defineStore("app", () => {
     }
   }
 
+  function checkTunnel(p: Project): Promise<boolean> {
+    return checkTunnelAt(p, adminPort(p.id));
+  }
+
+  /**
+   * 本机代理目标：udp/sudp 没法用 TCP 判断，直接视为就绪；
+   * 其余类型都转发到 localIP:localPort，用一次 TCP 连接确认本机服务是否已经起来。
+   */
+  function localTargetOf(p: Project): { host: string; port: number } | null {
+    const proxy = p.proxy;
+    if (!proxy || !proxy.localPort) return null;
+    if (proxy.type === "udp" || proxy.type === "sudp") return null;
+    const raw = (proxy.localIP || "").trim();
+    const host = !raw || raw === "0.0.0.0" || raw === "::" || raw === "[::]" ? "127.0.0.1" : raw;
+    return { host, port: proxy.localPort };
+  }
+
+  async function probeLocal(p: Project): Promise<boolean> {
+    const target = localTargetOf(p);
+    if (!target) return true;
+    try {
+      const r = await invoke<TcpProbe>("tcp_probe", {
+        host: target.host,
+        port: target.port,
+        timeoutMs: 700,
+      });
+      return r.ok;
+    } catch {
+      return false;
+    }
+  }
+
+  /** 进程在跑之后细分：隧道没通 → starting；隧道通了但本机服务没起 → waiting */
+  async function settleLiveState(p: Project, tunneled: boolean): Promise<void> {
+    if (!tunneled) {
+      p.state = "starting";
+      return;
+    }
+    const now = Date.now();
+    if (now - (localCheckAt[p.id] ?? 0) > 3000) {
+      localReady.value[p.id] = await probeLocal(p);
+      localCheckAt[p.id] = now;
+    }
+    p.state = localReady.value[p.id] ? "running" : "waiting";
+  }
+
   /** 手动进程：进程还活着吗 + 隧道连上了吗 */
   async function refreshProcState(p: Project): Promise<void> {
-    if (p.state !== "running" && p.state !== "starting") return;
+    if (p.state !== "running" && p.state !== "starting" && p.state !== "waiting") return;
     const info = await invoke<ProcInfo>("proc_info", { id: p.id });
     if (!info.running) {
       // 进程没了：frpc-exit 事件通常已把真实原因写进 projectErrors
@@ -1478,8 +1661,8 @@ export const useAppStore = defineStore("app", () => {
     }
     p.pid = info.pid ?? p.pid;
     p.uptime = info.uptime ? formatUptime(info.uptime) : "刚刚";
-    if (p.state === "starting") p.state = "running";
-    await checkTunnel(p);
+    const tunneled = await checkTunnel(p);
+    await settleLiveState(p, tunneled);
   }
 
   /** 服务托管：以前这里直接 continue，状态永远停在「安装那一刻」 */
@@ -1506,9 +1689,70 @@ export const useAppStore = defineStore("app", () => {
       delete traffic.value[p.id];
       return;
     }
-    p.state = "running";
     p.uptime = t("服务托管");
-    await checkTunnel(p);
+    const tunneled = await checkTunnel(p);
+    await settleLiveState(p, tunneled);
+  }
+
+  /**
+   * 外部导入的项目：本程序可能从没拉起过它，但本机的服务或别的 frpc 进程
+   * 其实已经在跑这份配置，按 进程 → 服务 → 其它 frpc 进程 的顺序确认。
+   */
+  async function refreshImportedState(p: Project): Promise<void> {
+    const info = await invoke<ProcInfo>("proc_info", { id: p.id });
+    if (info.running) {
+      p.state = "starting";
+      p.pid = info.pid ?? p.pid;
+      p.uptime = info.uptime ? formatUptime(info.uptime) : t("刚刚");
+      delete externalRun.value[p.id];
+      const tunneled = await checkTunnel(p);
+      await settleLiveState(p, tunneled);
+      return;
+    }
+    if (p.serviceName) {
+      try {
+        const st = await invoke<{ installed: boolean; running: boolean }>("service_state", {
+          name: p.serviceName,
+          id: p.id,
+        });
+        if (st.installed) {
+          p.serviceInstalled = true;
+          p.state = st.running ? "starting" : "stopped";
+          p.pid = undefined;
+          p.uptime = st.running ? t("服务托管") : undefined;
+          delete externalRun.value[p.id];
+          if (st.running) {
+            const tunneled = await checkTunnel(p);
+            await settleLiveState(p, tunneled);
+          } else tunnelOk.value[p.id] = false;
+          return;
+        }
+      } catch {
+        /* 服务查询失败就继续看外部进程 */
+      }
+    }
+    const srv = serverOf(p);
+    const name = (p.proxy.name || "").trim();
+    const hit = externalFrpc.value.find(
+      (e) => e.serverAddr === srv.addr && e.serverPort === srv.port && e.proxyNames.includes(name),
+    );
+    if (hit) {
+      p.pid = hit.pid;
+      p.uptime = t("外部进程");
+      externalRun.value[p.id] = true;
+      const tunneled = hit.adminPort
+        ? await checkTunnelAt(p, hit.adminPort)
+        : (tunnelOk.value[p.id] = true);
+      await settleLiveState(p, tunneled);
+      return;
+    }
+    delete externalRun.value[p.id];
+    if (p.state === "running" || p.state === "starting" || p.state === "waiting")
+      p.state = "stopped";
+    p.pid = undefined;
+    p.uptime = undefined;
+    tunnelOk.value[p.id] = false;
+    delete traffic.value[p.id];
   }
 
   /** frps 面板：只有用户填了面板地址才查询真实流量（frpc 本身没有流量指标） */
@@ -1592,15 +1836,29 @@ export const useAppStore = defineStore("app", () => {
     if (MOCK || !inTauri() || pollBusy) return;
     pollBusy = true;
     try {
+      // 外部导入的项目：本机可能已有别的 frpc 进程在跑这份配置
+      if (!projects.value.some((p) => p.imported && !p.serviceInstalled)) {
+        externalFrpc.value = [];
+      } else if (Date.now() - externalScanAt > 8000) {
+        externalScanAt = Date.now();
+        try {
+          externalFrpc.value = await invoke<ExternalFrpc[]>("find_external_frpc");
+        } catch {
+          externalFrpc.value = [];
+        }
+      }
       for (const p of projects.value) {
         try {
           if (p.serviceInstalled) await refreshServiceState(p);
+          else if (p.imported) await refreshImportedState(p);
           else await refreshProcState(p);
         } catch {
           /* 单个项目的探测失败不影响其它项目 */
         }
       }
-      const live = projects.value.filter((p) => p.state === "running" || p.state === "starting");
+      const live = projects.value.filter(
+        (p) => p.state === "running" || p.state === "starting" || p.state === "waiting",
+      );
       if (frpsPanel.value.enabled) await refreshPanelStats(live);
       for (const p of live) {
         if (!frpsPanel.value.enabled) {
@@ -1615,7 +1873,8 @@ export const useAppStore = defineStore("app", () => {
       // 已停止的项目不再保留采样，避免内存里越积越多
       for (const id of Object.keys(traffic.value)) {
         const p = projects.value.find((x) => x.id === id);
-        if (!p || (p.state !== "running" && p.state !== "starting")) delete traffic.value[id];
+        if (!p || (p.state !== "running" && p.state !== "starting" && p.state !== "waiting"))
+          delete traffic.value[id];
       }
     } finally {
       pollBusy = false;
@@ -2027,6 +2286,18 @@ export const useAppStore = defineStore("app", () => {
     load,
     persist,
     paths,
+    pathsInfo,
+    loadPathsInfo,
+    importOfflinePackage,
+    tomlScanOpen,
+    tomlScanning,
+    tomlCandidates,
+    tomlImporting,
+    openTomlScan,
+    closeTomlScan,
+    scanLocalToml,
+    scanTomlDir,
+    importTomlFiles,
     versionList,
     versions,
     defaultVersion,
@@ -2055,6 +2326,7 @@ export const useAppStore = defineStore("app", () => {
     refreshLocalVersions,
     projectLogs,
     tunnelOk,
+    externalRun,
     isAdmin,
     checkAdmin,
     platformInfo,

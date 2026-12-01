@@ -5,6 +5,7 @@ use serde::Serialize;
 use std::io::Read;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::collections::HashSet;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const BACKUP_KEEP: usize = 20;
@@ -347,6 +348,425 @@ pub fn project_dir_path(id: String) -> Result<String, String> {
     let dir = paths::project_dir(&id)?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建项目目录失败：{e}"))?;
     Ok(dir.display().to_string())
+}
+
+/// 本机常见的 frpc.toml（用于空项目时一键扫描导入）。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TomlCandidate {
+    pub path: String,
+    pub server: String,
+    pub proxies: usize,
+    pub modified: u64,
+}
+
+const TOML_SCAN_BUDGET: usize = 60000;
+const TOML_SCAN_DEPTH: usize = 4;
+const TOML_SCAN_LIMIT: usize = 50;
+
+const TOML_SKIP_DIRS: [&str; 12] = [
+    "appdata",
+    "node_modules",
+    "target",
+    ".git",
+    "windows",
+    "program files",
+    "program files (x86)",
+    "$recycle.bin",
+    "system volume information",
+    "tmp",
+    ".cache",
+    "library",
+];
+
+fn toml_candidate(path: &Path) -> Option<TomlCandidate> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > 1024 * 1024 {
+        return None;
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    let val: toml::Value = text.parse().ok()?;
+    let server = val
+        .get("serverAddr")
+        .and_then(|v| v.as_str())
+        .or_else(|| val.get("common").and_then(|c| c.get("serverAddr")).and_then(|v| v.as_str()))
+        .unwrap_or("")
+        .to_string();
+    let port = val
+        .get("serverPort")
+        .and_then(|v| v.as_integer())
+        .or_else(|| val.get("common").and_then(|c| c.get("serverPort")).and_then(|v| v.as_integer()))
+        .unwrap_or(0);
+    let proxies = val
+        .get("proxies")
+        .and_then(|v| v.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Some(TomlCandidate {
+        path: path.display().to_string(),
+        server: if port > 0 { format!("{server}:{port}") } else { server },
+        proxies,
+        modified,
+    })
+}
+
+fn walk_toml(dir: &Path, depth: usize, budget: &mut usize, out: &mut Vec<TomlCandidate>, deadline: Instant) {
+    if depth == 0 || *budget == 0 || out.len() >= TOML_SCAN_LIMIT || Instant::now() > deadline {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for entry in rd.flatten() {
+        if *budget == 0 || out.len() >= TOML_SCAN_LIMIT || Instant::now() > deadline {
+            return;
+        }
+        *budget = budget.saturating_sub(1);
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if ft.is_dir() {
+            let low = name.to_lowercase();
+            if TOML_SKIP_DIRS.contains(&low.as_str()) {
+                continue;
+            }
+            walk_toml(&path, depth - 1, budget, out, deadline);
+        } else if name.eq_ignore_ascii_case("frpc.toml") {
+            if let Some(c) = toml_candidate(&path) {
+                out.push(c);
+            }
+        }
+    }
+}
+
+/// 本机固定磁盘的根目录（Windows 为 A:\ ~ Z:\ 中存在的盘符；其它平台给几个常见根）。
+fn drive_roots() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        (b'A'..=b'Z')
+            .filter_map(|c| {
+                let root = PathBuf::from(format!("{}:\\", c as char));
+                root.is_dir().then_some(root)
+            })
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        ["/home", "/opt", "/srv", "/usr/local"]
+            .iter()
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .collect()
+    }
+}
+
+/// 扫描本机常见的 frpc.toml（桌面/下载/文档 → 程序目录 → 用户主目录，深度 4、条目上限 20000）。
+/// 不读托管目录 projects/ 里的配置，避免把已有项目再导入一遍。
+#[tauri::command]
+pub async fn scan_local_toml() -> Vec<TomlCandidate> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut out: Vec<TomlCandidate> = Vec::new();
+        let mut budget = TOML_SCAN_BUDGET;
+        let mut roots: Vec<PathBuf> = Vec::new();
+        // 先扫用户桌面上放 frpc.toml 的常见位置，再扫程序目录与整个主目录。
+        if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+            let home = PathBuf::from(home);
+            for sub in ["Desktop", "Downloads", "Documents"] {
+                let p = home.join(sub);
+                if p.is_dir() {
+                    roots.push(p);
+                }
+            }
+            if let Ok(base) = paths::base_dir() {
+                roots.push(base.clone());
+                if let Some(parent) = base.parent() {
+                    roots.push(parent.to_path_buf());
+                }
+            }
+            if let Ok(cwd) = std::env::current_dir() {
+                roots.push(cwd);
+            }
+            roots.push(home);
+        } else {
+            if let Ok(base) = paths::base_dir() {
+                roots.push(base.clone());
+                if let Some(parent) = base.parent() {
+                    roots.push(parent.to_path_buf());
+                }
+            }
+            if let Ok(cwd) = std::env::current_dir() {
+                roots.push(cwd);
+            }
+        }
+        let started = Instant::now();
+        // 最长 10 秒：全盘扫描很吃时间，超过就直接返回已有的结果。
+        let deadline = started + Duration::from_secs(10);
+        let managed = paths::projects_dir().ok();
+        for root in roots {
+            if !root.is_dir() || Instant::now() > deadline {
+                continue;
+            }
+            walk_toml(&root, TOML_SCAN_DEPTH, &mut budget, &mut out, deadline);
+        }
+        // 便携版 frp 常被放在别的盘（如 D:\Software\Network\frp），再按盘符全盘扫一遍。
+        // 系统盘放在最前面扫，保证 C 盘的配置不会被时限先耗光。
+        let system_drive = std::env::var("SystemDrive").ok();
+        let mut drives = drive_roots();
+        if let Some(sys) = &system_drive {
+            let sys_root = format!("{}\\", sys);
+            drives.sort_by_key(|d| {
+                if d.display().to_string().to_lowercase() == sys_root.to_lowercase() {
+                    0
+                } else {
+                    1
+                }
+            });
+        }
+        let mut drive_budget = 40000usize;
+        for drive in drives {
+            if Instant::now() > deadline || drive_budget == 0 {
+                break;
+            }
+            let mut local = drive_budget.min(10000);
+            walk_toml(&drive, 4, &mut local, &mut out, deadline);
+            drive_budget = drive_budget.saturating_sub(drive_budget.min(10000) - local);
+        }
+        if let Some(managed) = &managed {
+            let managed = managed.display().to_string();
+            out.retain(|c| !c.path.starts_with(&managed));
+        }
+        let mut seen = HashSet::new();
+        out.retain(|c| seen.insert(c.path.clone()));
+        out.sort_by(|a, b| b.modified.cmp(&a.modified));
+        out.truncate(TOML_SCAN_LIMIT);
+        out
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// 只扫描用户指定的目录（弹窗里的「选择目录…」），深度 6、条目上限 40000。
+#[tauri::command]
+pub async fn scan_toml_dir(dir: String) -> Vec<TomlCandidate> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut out: Vec<TomlCandidate> = Vec::new();
+        let mut budget = 40000usize;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        walk_toml(Path::new(&dir), 6, &mut budget, &mut out, deadline);
+        let mut seen = HashSet::new();
+        out.retain(|c| seen.insert(c.path.clone()));
+        out.sort_by(|a, b| b.modified.cmp(&a.modified));
+        out.truncate(TOML_SCAN_LIMIT);
+        out
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// 数据目录的绝对路径（状态栏展示与「打开所在位置」用）。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PathsInfo {
+    pub base: String,
+    pub projects: String,
+    pub config: String,
+    pub versions: String,
+}
+
+#[tauri::command]
+pub fn paths_info() -> Result<PathsInfo, String> {
+    let base = paths::base_dir()?;
+    Ok(PathsInfo {
+        projects: paths::projects_dir()?.display().to_string(),
+        config: paths::config_dir()?.join("store.json").display().to_string(),
+        versions: paths::versions_dir()?.display().to_string(),
+        base: base.display().to_string(),
+    })
+}
+
+/// 找出本机正在运行、但不是本程序拉起的 frpc 进程。
+/// 通过进程命令行里的 `-c <配置>` 读取配置文件，匹配服务器地址与代理名，
+/// 供「外部导入」的项目判断自己其实是否已经在运行。
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalFrpc {
+    pub pid: u32,
+    pub config_path: String,
+    pub server_addr: String,
+    pub server_port: u16,
+    pub proxy_names: Vec<String>,
+    pub admin_port: Option<u16>,
+}
+
+#[tauri::command]
+pub fn find_external_frpc() -> Vec<ExternalFrpc> {
+    let mut out = Vec::new();
+    for (pid, cmd) in frpc_processes() {
+        if let Some(item) = external_from(pid, &cmd) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+fn frpc_processes() -> Vec<(u32, String)> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let script = "$ErrorActionPreference='SilentlyContinue'; Get-CimInstance Win32_Process -Filter \"Name like 'frpc%'\" | ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }";
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    let Ok(out) = out else { return Vec::new() };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut list = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((pid, cmd)) = line.split_once('\t') {
+            if let Ok(pid) = pid.trim().parse::<u32>() {
+                list.push((pid, cmd.trim().to_string()));
+            }
+        }
+    }
+    list
+}
+
+#[cfg(not(windows))]
+fn frpc_processes() -> Vec<(u32, String)> {
+    let out = std::process::Command::new("ps").args(["-axo", "pid=,command="]).output();
+    let Ok(out) = out else { return Vec::new() };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut list = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || !line.contains("frpc") || !line.contains(" -c ") {
+            continue;
+        }
+        if let Some((pid, cmd)) = line.split_once(char::is_whitespace) {
+            if let Ok(pid) = pid.trim().parse::<u32>() {
+                list.push((pid, cmd.trim().to_string()));
+            }
+        }
+    }
+    list
+}
+
+fn cmdline_config(cmd: &str) -> Option<String> {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut quoted = false;
+    for ch in cmd.chars() {
+        match ch {
+            '"' => quoted = !quoted,
+            c if c.is_whitespace() && !quoted => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    for (i, token) in tokens.iter().enumerate() {
+        if token == "-c" || token == "--config" {
+            if let Some(next) = tokens.get(i + 1) {
+                return Some(next.clone());
+            }
+        }
+        if let Some(rest) = token.strip_prefix("--config=") {
+            if !rest.is_empty() {
+                return Some(rest.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// 读 frpc 配置：绝对路径直接读；相对路径时进程的当前目录未知，
+/// 沿本程序 exe 的上级目录逐级尝试（开发时 exe 在 target/debug，配置文件常在仓库根目录）。
+fn read_frpc_config(path: &str) -> Option<String> {
+    let p = Path::new(path);
+    if let Ok(text) = std::fs::read_to_string(p) {
+        return Some(text);
+    }
+    if !p.is_relative() {
+        return None;
+    }
+    let mut dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    for _ in 0..4 {
+        let Some(d) = dir else { break };
+        if let Ok(text) = std::fs::read_to_string(d.join(p)) {
+            return Some(text);
+        }
+        dir = d.parent().map(Path::to_path_buf);
+    }
+    None
+}
+
+fn external_from(pid: u32, cmd: &str) -> Option<ExternalFrpc> {
+    let config_path = cmdline_config(cmd)?;
+    let text = read_frpc_config(&config_path)?;
+    let root: toml::Value = text.parse().ok()?;
+    let common = root.get("common");
+    let server_addr = root
+        .get("serverAddr")
+        .and_then(toml::Value::as_str)
+        .or_else(|| common.and_then(|c| c.get("server_addr")).and_then(toml::Value::as_str))
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if server_addr.is_empty() {
+        return None;
+    }
+    let server_port = root
+        .get("serverPort")
+        .and_then(toml::Value::as_integer)
+        .or_else(|| common.and_then(|c| c.get("server_port")).and_then(toml::Value::as_integer))
+        .unwrap_or(7000);
+    if !(1..=65535).contains(&server_port) {
+        return None;
+    }
+    let mut proxy_names = Vec::new();
+    if let Some(list) = root.get("proxies").and_then(toml::Value::as_array) {
+        for p in list {
+            if let Some(name) = p.get("name").and_then(toml::Value::as_str) {
+                proxy_names.push(name.trim().to_string());
+            }
+        }
+    }
+    let admin_port = root
+        .get("webServer")
+        .and_then(|w| w.get("port"))
+        .and_then(toml::Value::as_integer)
+        .or_else(|| root.get("web").and_then(|w| w.get("port")).and_then(toml::Value::as_integer))
+        .filter(|p| (1..=65535).contains(p))
+        .map(|p| p as u16);
+    Some(ExternalFrpc {
+        pid,
+        config_path,
+        server_addr,
+        server_port: server_port as u16,
+        proxy_names,
+        admin_port,
+    })
 }
 
 fn resolve_target(host: &str, port: u16) -> Result<Vec<std::net::SocketAddr>, String> {

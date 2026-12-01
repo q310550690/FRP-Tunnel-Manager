@@ -7,7 +7,7 @@ import type { Project, TrafficSample, TrafficState } from "@/types";
 export const MOCK = import.meta.env.VITE_MOCK === "1";
 
 export const MOCK_SERVER = {
-  addr: "47.109.135.98",
+  addr: "203.0.113.10",
   port: 7000,
   protocol: "tcp" as const,
   tls: true,

@@ -50,6 +50,10 @@ function act(step: (typeof steps.value)[number]) {
   else emit("open-settings", step.focus);
 }
 
+function scanToml() {
+  store.openTomlScan();
+}
+
 function finish() {
   store.dismissGuide();
   emit("close");
@@ -100,6 +104,10 @@ function finish() {
           {{ $t("齿轮里修改") }}
         </span>
         <div class="foot-actions">
+          <button class="btn" :title="$t('扫描本机已有 frpc.toml 并导入为项目')" @click="scanToml">
+            <AppIcon name="search" :size="11" />
+            {{ $t("扫描本机 TOML") }}
+          </button>
           <button class="btn" @click="finish">{{ $t("跳过引导") }}</button>
           <button class="btn solid" @click="finish">{{ $t("开始使用") }}</button>
         </div>

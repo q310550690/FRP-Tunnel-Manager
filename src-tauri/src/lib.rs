@@ -370,6 +370,11 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .manage(proc::Procs::default())
+        .setup(|_app| {
+            // 如果上次是在应用内升级、且安装程序清空了程序目录，这里把快照还原回来。
+            update::restore_after_upgrade();
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             greet,
             is_elevated,
@@ -391,6 +396,7 @@ pub fn run() {
             versions::version_scan_external,
             versions::version_probe_file,
             versions::version_take_over,
+            versions::version_import_package,
             proc::project_write_toml,
             proc::project_delete,
             proc::proc_start,
@@ -403,6 +409,7 @@ pub fn run() {
             proc::frpc_status,
             tools::tcp_probe,
             tools::tls_probe,
+            tools::find_external_frpc,
             tools::dns_resolve,
             tools::port_check,
             tools::frps_proxy_stats,
@@ -411,6 +418,9 @@ pub fn run() {
             tools::backup_read,
             tools::toml_validate,
             tools::project_dir_path,
+            tools::paths_info,
+            tools::scan_local_toml,
+            tools::scan_toml_dir,
             svc::platform_info,
             svc::service_install,
             svc::service_uninstall,

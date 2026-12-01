@@ -763,6 +763,53 @@ pub async fn version_probe_file(path: String) -> Result<ExternalVersion, String>
     .map_err(|e| format!("读取 frpc 失败：{e}"))?
 }
 
+/// 导入离线包：选一个本机 frpc，探测版本后直接复制进版本库（等同「安装」），
+/// 并返回同目录下 `frpc.toml` 的路径（存在时），供前端按「新建项目」流程连带导入。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportedPackage {
+    pub version: String,
+    pub path: String,
+    pub toml: Option<String>,
+}
+
+#[tauri::command]
+pub async fn version_import_package(path: String) -> Result<ImportedPackage, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let src = frpc_source(&path)?;
+        let version = probe_version(&src).ok_or_else(|| {
+            format!("无法识别 frpc 版本：{}", src.display())
+        })?;
+        let ver = paths::safe_ver(&version)?;
+        let dst = paths::frpc_exe(&ver)?;
+        if dst.exists() {
+            return Err(format!("frp {ver} 已经在版本库里了"));
+        }
+        if let Some(dir) = dst.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("创建版本目录失败：{e}"))?;
+        }
+        std::fs::copy(&src, &dst).map_err(|e| format!("复制 frpc 失败：{e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| format!("设置 frpc 可执行权限失败：{e}"))?;
+        }
+        let toml = src
+            .parent()
+            .map(|p| p.join("frpc.toml"))
+            .filter(|p| p.is_file())
+            .map(|p| p.display().to_string());
+        Ok(ImportedPackage {
+            version: ver,
+            path: dst.display().to_string(),
+            toml,
+        })
+    })
+    .await
+    .map_err(|e| format!("导入离线包失败：{e}"))?
+}
+
 /// 接管外部 frpc：复制进便携版本库 `versions/<version>/frpc[.exe]`，
 /// 之后就能像内置版本一样使用；只复制，不改动源文件。
 #[tauri::command]

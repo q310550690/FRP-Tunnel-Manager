@@ -1,4 +1,11 @@
-export type ServiceState = "running" | "stopped" | "starting" | "stopping" | "error" | "not-installed";
+export type ServiceState =
+  | "running"
+  | "waiting"
+  | "stopped"
+  | "starting"
+  | "stopping"
+  | "error"
+  | "not-installed";
 
 export type ProxyType = "tcp" | "udp" | "http" | "https" | "stcp" | "xtcp" | "sudp";
 
@@ -369,4 +376,37 @@ export interface TlsProbe {
   ok: boolean;
   ms: number;
   detail: string;
+}
+
+/** 本机由其它途径启动、不属于本程序管理的 frpc 进程 */
+/** 数据目录绝对路径（状态栏展示 + 打开所在位置） */
+export interface PathsInfo {
+  base: string;
+  projects: string;
+  config: string;
+  versions: string;
+}
+
+/** 扫描到的本机 frpc.toml */
+export interface TomlCandidate {
+  path: string;
+  server: string;
+  proxies: number;
+  modified: number;
+}
+
+/** 导入离线包的结果：版本已复制进版本库，toml 为同目录 frpc.toml（若有） */
+export interface ImportedPackage {
+  version: string;
+  path: string;
+  toml: string | null;
+}
+
+export interface ExternalFrpc {
+  pid: number;
+  configPath: string;
+  serverAddr: string;
+  serverPort: number;
+  proxyNames: string[];
+  adminPort: number | null;
 }

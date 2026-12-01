@@ -70,9 +70,13 @@ const events = computed(() => {
     .slice(-5)
     .reverse()
     .map((raw) => {
-      const m = raw.match(/^(\d{2}):(\d{2}):(\d{2})[^\[]*\[[^\]]*\]\s*(.*)$/);
-      if (m) return { t: `${m[1]}:${m[2]}:${m[3]}`, text: m[4] };
-      return { t: "", text: raw };
+      // frpc 日志形如 "2026-11-30 15:52:34.006 [I] [control.go:169] ..."，时间列只取 HH:MM:SS
+      const m = raw.match(/(\d{2}:\d{2}:\d{2})(?:\.\d+)?\s*\[([^\]]+)\]\s*(.*)$/);
+      if (m) {
+        const lvl = m[2].toLowerCase();
+        return { t: m[1], text: m[3], lvl: lvl.startsWith("e") ? "err" : lvl.startsWith("w") ? "warn" : "ok" };
+      }
+      return { t: "", text: raw, lvl: "ok" };
     });
 });
 
@@ -254,14 +258,15 @@ async function runDiag() {
       <div v-if="events.length === 0" class="tl-empty muted">{{ $t("暂无事件，启动后这里显示 frpc 的最新日志。") }}</div>
       <div v-for="(e, i) in events" :key="i" class="tl-row">
         <span class="tl-time mono">{{ e.t }}</span>
-        <span class="tl-led" data-lvl="ok" />
+        <span class="tl-led" :data-lvl="e.lvl" />
         <span class="tl-text">{{ e.text }}</span>
       </div>
     </div>
 
     <div v-if="errorText" class="err-strip">
       <AppIcon name="warn" :size="14" />
-      {{ $t("最近一次失败：") }}<span class="mono err-text">{{ errorText }}</span>
+      <span class="err-label">{{ $t("最近一次失败：") }}</span>
+      <span class="mono err-text">{{ errorText }}</span>
       <button class="btn sm err-link" @click="store.select(p.id)">{{ $t("查看日志") }}</button>
     </div>
     <div v-else-if="p.state === 'waiting'" class="warn-strip">
@@ -534,7 +539,12 @@ async function runDiag() {
   background: var(--red-soft);
   color: var(--text);
 }
+.err-label {
+  flex: none;
+  white-space: nowrap;
+}
 .err-text {
+  flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;

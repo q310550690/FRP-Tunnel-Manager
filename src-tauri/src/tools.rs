@@ -745,7 +745,6 @@ fn frpc_services_cached() -> Vec<FrpcService> {
     fresh
 }
 
-#[cfg(windows)]
 #[cfg(not(windows))]
 fn frpc_services_cached() -> Vec<FrpcService> {
     Vec::new()

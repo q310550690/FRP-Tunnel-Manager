@@ -554,5 +554,7 @@
   "运行方式": "Modo de ejecución",
   "手动进程": "Proceso manual",
   "外部项目由其它 frpc 进程运行，不能在这里安装或卸载服务": "Este proyecto lo ejecuta un proceso frpc externo; aquí no se pueden instalar ni quitar servicios.",
-  "外部项目由其它 frpc 进程运行，配置不可修改；如需接管请先转为内部项目。": "Este proyecto se ejecuta con un proceso frpc externo, así que su configuración no se puede modificar. Conviértelo en proyecto interno para asumirlo."
+  "外部项目由其它 frpc 进程运行，配置不可修改；如需接管请先转为内部项目。": "Este proyecto se ejecuta con un proceso frpc externo, así que su configuración no se puede modificar. Conviértelo en proyecto interno para asumirlo.",
+  "刷新版本列表": "Actualizar la lista de versiones",
+  "已刷新版本列表": "Lista de versiones actualizada"
 }

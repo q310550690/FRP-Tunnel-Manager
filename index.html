@@ -224,6 +224,19 @@
       </div>
     </div>
     <div id="app"></div>
+    <script>
+      // 启动页即窗口本身：按住任意位置即可拖动窗口（此时 Vue 还没挂载）。
+      (function () {
+        var splash = document.querySelector(".ftp-splash");
+        if (!splash) return;
+        splash.addEventListener("mousedown", function (event) {
+          if (event.button !== 0) return;
+          var internals = window.__TAURI_INTERNALS__;
+          if (!internals || typeof internals.invoke !== "function") return;
+          internals.invoke("plugin:window|start_dragging").catch(function () {});
+        });
+      })();
+    </script>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

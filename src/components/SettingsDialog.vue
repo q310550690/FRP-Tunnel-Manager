@@ -136,6 +136,13 @@ watch(
   }
 );
 
+/** 手动刷新版本列表：填好代理后不必等下次打开设置 */
+async function refreshVersions() {
+  await store.fetchReleases();
+  if (store.releaseError) ElMessage.warning(store.releaseError);
+  else ElMessage.success(t("已刷新版本列表"));
+}
+
 /** 打开设置页时定位到指定分区，并短暂高亮，避免用户找不到 */
 function focusSection(focus: SettingsFocus) {
   if (!focus) return;
@@ -479,12 +486,22 @@ async function importConfig() {
               <span v-else-if="store.hasInstalledFrp" class="tag mono">{{ $t("未设置默认") }}</span>
               <span v-else class="tag err mono">{{ $t("未安装") }}</span>
             </span>
-            <span class="hint mono">
-              {{
-                store.releaseLoading
-                  ? $t("正在获取 GitHub Releases…")
-                  : store.releaseError || $t("来源 GitHub Releases")
-              }}
+            <span class="head-right">
+              <span class="hint mono">
+                {{
+                  store.releaseLoading
+                    ? $t("正在获取 GitHub Releases…")
+                    : store.releaseError || $t("来源 GitHub Releases")
+                }}
+              </span>
+              <button
+                class="btn icon"
+                :disabled="store.releaseLoading"
+                :title="$t('刷新版本列表')"
+                @click="refreshVersions"
+              >
+                <AppIcon name="refresh" :size="13" />
+              </button>
             </span>
           </div>
 
@@ -1103,4 +1120,10 @@ async function importConfig() {
   background: var(--accent-soft);
   cursor: default;
 }
+.head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+}
+
 </style>

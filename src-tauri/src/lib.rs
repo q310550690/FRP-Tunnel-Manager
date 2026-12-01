@@ -369,17 +369,55 @@ pub fn verify_service(out_path: &str) {
     write_report(out_path, ok, &name, &steps);
 }
 
+/// 读取 store.json 里记住的窗口尺寸/位置并应用（物理像素）。
+/// 读不到或数值无效时保持 tauri.conf.json 里的默认尺寸，由系统居中。
+fn apply_saved_window(win: &tauri::WebviewWindow) {
+    let Ok(dir) = paths::config_dir() else { return };
+    let Ok(text) = std::fs::read_to_string(dir.join("store.json")) else { return };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return };
+    let Some(ws) = v.get("windowState").filter(|x| !x.is_null()) else { return };
+    let num = |k: &str| ws.get(k).and_then(|x| x.as_f64()).unwrap_or(0.0);
+    let (x, y, w, h) = (num("x"), num("y"), num("w"), num("h"));
+    let maximized = ws.get("maximized").and_then(|b| b.as_bool()).unwrap_or(false);
+
+    if w >= 800.0 && h >= 500.0 {
+        let _ = win.set_size(tauri::PhysicalSize::new(w as u32, h as u32));
+    }
+    if x.abs() < 20000.0 && y.abs() < 20000.0 {
+        let _ = win.set_position(tauri::PhysicalPosition::new(x as i32, y as i32));
+    }
+    if maximized {
+        let _ = win.maximize();
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.unminimize();
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .manage(proc::Procs::default())
-        .setup(|_app| {
+        .setup(|app| {
             // 如果上次是在应用内升级、且安装程序清空了程序目录，这里把快照还原回来。
             // 放到后台线程，避免拷贝大目录时阻塞窗口创建（表现为「启动未响应」）。
             std::thread::spawn(update::restore_after_upgrade);
+
+            // 窗口在配置里是 visible:false（避免先按默认尺寸显示、再跳到记忆尺寸）。
+            // 这里不依赖前端 JS：Rust 侧直接读 store.json 的记忆尺寸/位置，设好再显示，
+            // 用户点图标后立刻看到窗口与启动页，而不是黑屏等 WebView2 起来。
+            if let Some(win) = app.get_webview_window("main") {
+                apply_saved_window(&win);
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

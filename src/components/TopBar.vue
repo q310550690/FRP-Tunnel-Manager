@@ -58,11 +58,22 @@ async function onTopbarMouseDown(e: MouseEvent) {
   if (dragging) return;
   dragging = true;
   try {
-    // Windows 上窗口未激活时，首次按下只用于激活窗口，直接 startDragging 会被忽略，
-    // 用户看到的就是「有时候拖不动」。先聚焦再拖。
-    const focused = await win.isFocused().catch(() => true);
-    if (!focused) await win.setFocus().catch(() => undefined);
-    await win.startDragging();
+    // Windows 上窗口未激活/刚激活时，第一次 startDragging 会被忽略（表现为「有时候拖不动」）。
+    // 注意 isFocused() 有时会滞后于真实的 OS 激活状态，所以再用 document.hasFocus() 兜一层：
+    // 只要页面本身没拿到焦点，就先激活窗口、等激活消息落地，再发起拖动。
+    const focused = await win.isFocused().catch(() => false);
+    if (!focused || !document.hasFocus()) {
+      await win.setFocus().catch(() => undefined);
+      await new Promise((resolve) => window.setTimeout(resolve, 90));
+    }
+    try {
+      await win.startDragging();
+    } catch (err) {
+      console.warn("窗口拖动失败，重试：", err);
+      await win.setFocus().catch(() => undefined);
+      await new Promise((resolve) => window.setTimeout(resolve, 60));
+      await win.startDragging();
+    }
   } catch (err) {
     console.warn("窗口拖动失败：", err);
   } finally {

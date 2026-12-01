@@ -268,6 +268,8 @@ export const useAppStore = defineStore("app", () => {
   const downCheckAt: Record<string, number> = {};
   /** 黄灯「等待中」的具体原因，悬停与详情共用 */
   const waitKind = ref<Record<string, "connecting" | "local" | "no-frpc" | "external-local">>({});
+  /** 用户是否希望这个项目在跑（手动启动 / 装为服务）：只有期望运行的项目才允许出现「等待中」 */
+  const wantRun = ref<Record<string, boolean>>({});
   /** 外部导入的项目，如果跑的 frpc 不归本程序管，标记在这里 */
   const externalRun = ref<Record<string, boolean>>({});
   /** 项目 id → 托管它的外部服务名（如 nssm 服务名），用于界面说明 */
@@ -451,6 +453,9 @@ export const useAppStore = defineStore("app", () => {
             data.selectedId && projects.value.some((p) => p.id === data.selectedId)
               ? data.selectedId
               : projects.value[0].id;
+          for (const p of projects.value) {
+            if (p.serviceInstalled) wantRun.value[p.id] = true;
+          }
         }
         if (data.server) {
           const next = { ...data.server };
@@ -523,6 +528,9 @@ export const useAppStore = defineStore("app", () => {
     // 截图/演示模式：用固定假数据铺满界面，且不落盘、不轮询
     if (MOCK) {
       projects.value = mockProjects();
+      for (const p of projects.value) {
+        if (p.serviceInstalled) wantRun.value[p.id] = true;
+      }
       selectedId.value = projects.value[0]?.id ?? "";
       traffic.value = mockTraffic();
       projectLogs.value = mockLogs();
@@ -995,6 +1003,7 @@ export const useAppStore = defineStore("app", () => {
           : "检测到 FRP 未安装，请先安装一个",
       );
     }
+    wantRun.value[id] = true;
     p.state = "starting";
     waitKind.value[id] = "connecting";
     try {
@@ -1014,6 +1023,7 @@ export const useAppStore = defineStore("app", () => {
       clearProjectError(id);
       if (info.pid) procPid.value[id] = info.pid;
     } catch (e) {
+      wantRun.value[id] = false;
       p.state = "error";
       setProjectError(id, String(e).replace(/^Error:\s*/, ""));
       throw e;
@@ -1027,6 +1037,7 @@ export const useAppStore = defineStore("app", () => {
       throw new Error(t("该项目由外部 frpc 进程运行，请到对应的服务或终端里停止它"));
     }
     // 先标记停止，避免 frpc-exit 事件把手动停止误判成「断线」
+    wantRun.value[id] = false;
     p.state = "stopped";
     p.pid = undefined;
     p.uptime = undefined;
@@ -1071,6 +1082,7 @@ export const useAppStore = defineStore("app", () => {
       });
     }
     p.serviceInstalled = true;
+    wantRun.value[id] = true;
     p.state = "running";
     p.updatedAt = nowText();
   }
@@ -1082,6 +1094,7 @@ export const useAppStore = defineStore("app", () => {
       await invoke("service_uninstall", { name: p.serviceName, id: p.id });
     }
     p.serviceInstalled = false;
+    wantRun.value[id] = false;
     p.state = "stopped";
     p.pid = undefined;
     p.uptime = undefined;
@@ -1115,6 +1128,7 @@ export const useAppStore = defineStore("app", () => {
     delete externalService.value[id];
     delete waitKind.value[id];
     delete downCheckAt[id];
+    delete wantRun.value[id];
     if (selectedId.value === id) {
       const next = projects.value[Math.min(idx, projects.value.length - 1)];
       selectedId.value = next?.id ?? "";
@@ -1737,6 +1751,12 @@ export const useAppStore = defineStore("app", () => {
 
   /** 进程/服务没在跑：本机端口在监听也算「等待中」，而不是「已停止」 */
   async function settleDownState(p: Project): Promise<void> {
+    // 从没启动过、也没装成服务的项目（比如只填了名字/端口）：本机端口在听也跟它无关，就是「已停止」
+    if (!wantRun.value[p.id]) {
+      p.state = "stopped";
+      delete waitKind.value[p.id];
+      return;
+    }
     if (projectErrors.value[p.id]) {
       p.state = "error";
       delete waitKind.value[p.id];
@@ -1985,7 +2005,10 @@ export const useAppStore = defineStore("app", () => {
       // 未运行的项目也探一下本机端口：本地服务在跑而 frpc 没起，同样算「等待中」
       for (const p of projects.value) {
         if (isLive(p) || p.state === "error") continue;
+        if (!wantRun.value[p.id]) continue;
         if (!localTargetOf(p)) continue;
+        const downSrv = serverOf(p);
+        if (!downSrv || !downSrv.addr.trim() || !isVersionInstalled(p.version)) continue;
         if (Date.now() - (downCheckAt[p.id] ?? 0) < 10000) continue;
         downCheckAt[p.id] = Date.now();
         try {

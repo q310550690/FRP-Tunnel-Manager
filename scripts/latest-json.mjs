@@ -34,7 +34,11 @@ function walk(d) {
   return out;
 }
 
-const assets = walk(dir).sort((a, b) => a.name.localeCompare(b.name));
+const assets = walk(dir)
+  // action-gh-release 上传时会把空格替换成点号（例如 "FRP Tunnel Manager_0.5.0.dmg"），
+  // 这里同步一份，保证 latest.json 里的文件名与 release 资产完全一致。
+  .map((a) => ({ ...a, name: a.name.replace(/\s+/g, ".") }))
+  .sort((a, b) => a.name.localeCompare(b.name));
 if (assets.length === 0) {
   console.error(`没有在 ${dir} 下找到安装包`);
   process.exit(1);

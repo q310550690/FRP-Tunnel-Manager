@@ -746,6 +746,12 @@ fn frpc_services_cached() -> Vec<FrpcService> {
 }
 
 #[cfg(windows)]
+#[cfg(not(windows))]
+fn frpc_services_cached() -> Vec<FrpcService> {
+    Vec::new()
+}
+
+#[cfg(windows)]
 fn frpc_processes() -> Vec<FrpcProc> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;

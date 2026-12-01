@@ -9,8 +9,11 @@ const store = useAppStore();
 const picked = ref<string[]>([]);
 
 const count = computed(() => store.tomlCandidates.length);
+const selectable = computed(() =>
+  store.tomlCandidates.filter((c) => !store.isTomlImported(c.path)),
+);
 const allPicked = computed(
-  () => count.value > 0 && picked.value.length === count.value,
+  () => selectable.value.length > 0 && picked.value.length === selectable.value.length,
 );
 
 watch(
@@ -24,13 +27,14 @@ watch(
 );
 
 function toggle(path: string) {
+  if (store.isTomlImported(path)) return;
   picked.value = picked.value.includes(path)
     ? picked.value.filter((p) => p !== path)
     : [...picked.value, path];
 }
 
 function toggleAll() {
-  picked.value = allPicked.value ? [] : store.tomlCandidates.map((c) => c.path);
+  picked.value = allPicked.value ? [] : selectable.value.map((c) => c.path);
 }
 
 async function pickDir() {
@@ -42,14 +46,22 @@ async function pickDir() {
 }
 
 async function doImport() {
-  const paths = picked.value.length ? picked.value : store.tomlCandidates.map((c) => c.path);
-  if (!paths.length) return;
+  const paths = picked.value.length
+    ? picked.value
+    : selectable.value.map((c) => c.path);
+  if (!paths.length) {
+    ElMessage.warning(t("选中的配置都已经导入过了"));
+    return;
+  }
   const r = await store.importTomlFiles(paths);
   if (r.projects > 0) {
     ElMessage.success(t("已导入 {count} 个项目", { count: r.projects }));
   }
   if (r.failed.length) {
     ElMessage.error(t("有 {count} 个文件导入失败", { count: r.failed.length }));
+  }
+  if (r.skipped) {
+    ElMessage.warning(t("已跳过 {count} 个已导入的配置", { count: r.skipped }));
   }
   if (r.projects > 0) store.closeTomlScan();
 }
@@ -101,7 +113,8 @@ async function doImport() {
           v-for="c in store.tomlCandidates"
           :key="c.path"
           class="scan-row"
-          :class="{ on: picked.includes(c.path) }"
+          :class="{ on: picked.includes(c.path), done: store.isTomlImported(c.path) }"
+          :disabled="store.isTomlImported(c.path)"
           @click="toggle(c.path)"
         >
           <span class="tick"><AppIcon v-if="picked.includes(c.path)" name="ok" :size="11" /></span>
@@ -111,6 +124,7 @@ async function doImport() {
               <span class="mono">{{ c.server || $t("未指定服务器") }}</span>
               <span class="dot">·</span>
               <span>{{ $t("{n} 个代理", { n: c.proxies }) }}</span>
+              <span v-if="store.isTomlImported(c.path)" class="tag ext">{{ $t("已导入") }}</span>
             </span>
           </span>
         </button>

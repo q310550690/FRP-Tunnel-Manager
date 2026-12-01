@@ -35,11 +35,13 @@ watch(
 
 const iconName = computed<IconName>(() => (p.value?.icon as IconName) ?? "file");
 const installed = computed(() => !!p.value && p.value.serviceInstalled === true);
+const isExternal = computed(() => p.value?.state === "external");
 const running = computed(
   () =>
     p.value?.state === "running" ||
     p.value?.state === "starting" ||
-    p.value?.state === "waiting",
+    p.value?.state === "waiting" ||
+    p.value?.state === "external",
 );
 
 async function run(fn: () => Promise<void>, ok: string) {
@@ -75,6 +77,10 @@ function toggle() {
   if (!p.value) return;
   if (running.value) {
     void run(() => store.stopProject(p.value!.id), t("已停止"));
+    return;
+  }
+  if (isExternal.value) {
+    ElMessage.warning(t("外部项目由其它 frpc 进程运行，不能在这里安装或卸载服务"));
     return;
   }
   const miss = missingFrpVersion();
@@ -130,7 +136,9 @@ async function removeProject() {
   }
   const name = proj.proxy.name || proj.name;
   // 外部导入的项目只是从列表移除，磁盘上的 frpc.toml / 日志属于外部文件，收编后才归本程序管理
-  const message = proj.imported
+  const message = proj.state === "external"
+    ? t("「{name}」由本机外部 frpc 进程运行，移除只是从列表移除，不会停止该进程，也不会删除磁盘上的文件。", { name })
+    : proj.imported
     ? running.value
       ? t("删除「{name}」只是把它从列表移除，不会删除导入的 frpc.toml 与日志文件。项目正在运行，删除前会先停止。", { name })
       : t("删除「{name}」只是把它从列表移除，不会删除导入的 frpc.toml 与日志文件。", { name })
@@ -178,7 +186,22 @@ async function needFrp(version: string) {
         <span class="p-ico"><AppIcon :name="iconName" :size="16" /></span>
         <h1>{{ p.proxy.name || p.name }}</h1>
         <span class="tag">{{ templateName(p.templateKey, p.template) }}</span>
-        <span class="tag" :class="{ on: p.state === 'running', err: p.state === 'error' }">
+        <span
+          class="tag"
+          :class="{
+            on: p.state === 'running',
+            err: p.state === 'error',
+            info: p.state === 'external',
+            warn: p.state === 'waiting' || p.state === 'starting',
+          }"
+          :title="
+            p.state === 'external'
+              ? $t('由本机其它 frpc 进程运行，本程序无法停止它')
+              : p.state === 'waiting' || p.state === 'starting'
+                ? store.waitText(p)
+                : undefined
+          "
+        >
           {{ stateLabel(p.state) }}
         </span>
         <span
@@ -190,12 +213,6 @@ async function needFrp(version: string) {
         <span v-if="p.imported" class="tag ext" :title="$t('由外部文件导入，使用项目自带的 frp 版本')">{{
           $t("外部导入")
         }}</span>
-        <span
-          v-if="store.externalRun[p.id]"
-          class="tag"
-          :title="$t('由本机其它 frpc 进程运行，本程序无法停止它')"
-          >{{ $t("外部进程") }}</span
-        >
         <span
           v-if="installed"
           class="tag on"
@@ -222,7 +239,13 @@ async function needFrp(version: string) {
           <AppIcon name="restart" :size="13" />
           {{ $t("重启") }}
         </button>
-        <button class="btn" :class="installed ? 'danger' : 'accent'" :disabled="busy" @click="toggleInstall">
+        <button
+          class="btn"
+          :class="installed ? 'danger' : 'accent'"
+          :disabled="busy || isExternal"
+          :title="isExternal ? $t('外部项目由其它 frpc 进程运行，不能在这里安装或卸载服务') : undefined"
+          @click="toggleInstall"
+        >
           <AppIcon :name="installed ? 'uninstall' : 'install'" :size="13" />
           {{ installed ? $t("卸载服务") : $t("安装服务") }}
         </button>
@@ -261,10 +284,6 @@ async function needFrp(version: string) {
 
     <!-- 下：日志占满整行 -->
     <section class="pane logs-pane">
-      <div class="pane-head">
-        <span class="label">{{ $t("运行日志") }}</span>
-        <span class="hint mono">./projects/{{ p.id }}/frpc.log</span>
-      </div>
       <div class="pane-body"><el-scrollbar ref="logScroll"><LogsTab /></el-scrollbar></div>
     </section>
   </section>

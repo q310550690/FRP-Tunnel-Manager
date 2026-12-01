@@ -112,6 +112,15 @@ onUnmounted(() => unlisten?.());
       </button>
       <button
         class="chip"
+        :class="{ on: store.filter === 'waiting' }"
+        @click="store.setFilter('waiting')"
+      >
+        <LedDot state="waiting" :size="7" :pulse="false" />
+        <span class="mono num">{{ store.counts.waiting }}</span>
+        <span>{{ $t("等待") }}</span>
+      </button>
+      <button
+        class="chip"
         :class="{ on: store.filter === 'stopped' }"
         @click="store.setFilter('stopped')"
       >
@@ -127,6 +136,16 @@ onUnmounted(() => unlisten?.());
         <LedDot state="error" :size="7" :pulse="false" />
         <span class="mono num">{{ store.counts.error }}</span>
         <span>{{ $t("错误") }}</span>
+      </button>
+      <button
+        v-if="store.counts.external > 0"
+        class="chip"
+        :class="{ on: store.filter === 'external' }"
+        @click="store.setFilter('external')"
+      >
+        <LedDot state="external" :size="7" :pulse="false" />
+        <span class="mono num">{{ store.counts.external }}</span>
+        <span>{{ $t("外部") }}</span>
       </button>
     </div>
 

@@ -147,6 +147,8 @@ function reset() {
 
 watch(optims, () => { void loadRdp(); }, { immediate: true });
 
+const locked = computed(() => project.value?.state === "external");
+
 const toml = computed(() => {
   const s = effectiveServer.value;
   const auth = s.authMethod === "token" && s.token ? ["", "[auth]", 'method = "token"', `token = "${s.token}"`] : [];
@@ -253,8 +255,8 @@ async function adoptSystemVersion() {
           { id: p.id, version: target },
         );
   try {
-    await ElMessageBox.confirm(body, t("使用系统 frp 版本"), {
-      confirmButtonText: needInstall ? t("下载并使用") : t("使用"),
+    await ElMessageBox.confirm(body, t("转为内部项目"), {
+      confirmButtonText: needInstall ? t("下载并使用") : t("转为内部项目"),
       cancelButtonText: t("取消"),
       type: "info",
     });
@@ -276,7 +278,7 @@ async function adoptSystemVersion() {
     }
   }
   await store.adoptImportedProject(p.id, target);
-  ElMessage.success(t("已改用系统 frp 版本 {version}", { version: target }));
+  ElMessage.success(t("已转为内部项目"));
 }
 
 function resetOverride() {
@@ -428,15 +430,15 @@ watch(project, () => {
   <div class="panel">
     <Teleport to="#cfg-actions" defer>
       <button class="btn sm" @click="openBackups"><AppIcon name="clock" :size="12" />{{ $t("备份") }}</button>
-      <button class="btn sm" @click="reset"><AppIcon name="restart" :size="12" />{{ $t("还原") }}</button>
-      <button class="btn sm accent" @click="save"><AppIcon name="ok" :size="12" />{{ $t("保存配置") }}</button>
+      <button class="btn sm" :disabled="locked" @click="reset"><AppIcon name="restart" :size="12" />{{ $t("还原") }}</button>
+      <button class="btn sm accent" :disabled="locked" @click="save"><AppIcon name="ok" :size="12" />{{ $t("保存配置") }}</button>
     </Teleport>
 
     <div v-if="project?.imported" class="override-note import-note">
       <AppIcon name="inbox" :size="13" />
-      <span class="flex1">{{ $t("外部导入 · 自带 frp {version}", { version: project.version || $t("未指定") }) }}</span>
+      <span class="flex1">{{ $t("外部导入 · 自带 FRP") }}</span>
       <button class="btn sm accent" :disabled="adoptBusy" @click="adoptSystemVersion">
-        {{ adoptBusy ? $t("下载中 {pct}%", { pct: adoptPct }) : $t("使用系统 frp 版本") }}
+        {{ adoptBusy ? $t("下载中 {pct}%", { pct: adoptPct }) : $t("转为内部项目") }}
       </button>
     </div>
 
@@ -446,6 +448,12 @@ watch(project, () => {
       <button class="btn sm" @click="resetOverride">{{ $t("还原为表单") }}</button>
     </div>
 
+    <div v-if="locked" class="override-note lock-note">
+      <AppIcon name="warn" :size="13" />
+      <span class="flex1">{{ $t("外部项目由其它 frpc 进程运行，配置不可修改；如需接管请先转为内部项目。") }}</span>
+    </div>
+
+    <div class="cfg-lock" :inert="locked">
     <div class="section">
       <div class="section-head">
         <span class="label">{{ $t("项目") }}</span>
@@ -467,18 +475,24 @@ watch(project, () => {
         <div class="row">
           <label>{{ $t("frp 版本") }}</label>
           <div class="ctl">
-            <el-select
-              v-model="form.version"
-              size="small"
-              :placeholder="
-                store.defaultVersion
-                  ? $t('跟随全局 {version}', { version: store.defaultVersion })
-                  : $t('未安装')
-              "
-            >
-              <el-option v-for="v in versionOptions" :key="v" :label="v" :value="v" />
-            </el-select>
-            <span class="hint">{{ $t("默认跟随全局 {version}，项目内可单独指定", { version: store.defaultVersion || $t("未安装") }) }}</span>
+            <template v-if="project?.state === 'external'">
+              <span class="mono">{{ project.version || $t("未指定") }}</span>
+              <span class="hint">{{ $t("外部项目由其它 frpc 进程运行，版本跟随它自己的配置") }}</span>
+            </template>
+            <template v-else>
+              <el-select
+                v-model="form.version"
+                size="small"
+                :placeholder="
+                  store.defaultVersion
+                    ? $t('跟随全局 {version}', { version: store.defaultVersion })
+                    : $t('未安装')
+                "
+              >
+                <el-option v-for="v in versionOptions" :key="v" :label="v" :value="v" />
+              </el-select>
+              <span class="hint">{{ $t("默认跟随全局 {version}，项目内可单独指定", { version: store.defaultVersion || $t("未安装") }) }}</span>
+            </template>
           </div>
         </div>
       </div>
@@ -499,7 +513,7 @@ watch(project, () => {
         <div class="row">
           <label>{{ $t("独立配置") }}</label>
           <div class="ctl">
-            <el-switch v-model="useOwnServer" size="small" />
+            <el-switch v-model="useOwnServer" size="small" :disabled="locked" />
             <span class="hint">{{ $t("关闭时使用设置页里的全局服务器；打开后可让这个项目连另一台 frps。") }}</span>
           </div>
         </div>
@@ -528,7 +542,7 @@ watch(project, () => {
           <div class="row">
             <label>TLS</label>
             <div class="ctl">
-              <el-switch v-model="srv.tls" size="small" />
+              <el-switch v-model="srv.tls" size="small" :disabled="locked" />
               <span class="hint">{{ $t("公网建议开启，需与 frps 的 transport.tls 保持一致。") }}</span>
             </div>
           </div>
@@ -638,7 +652,7 @@ watch(project, () => {
         <div class="row">
           <label>{{ $t("独立配置") }}</label>
           <div class="ctl">
-            <el-switch v-model="useOwnTransport" size="small" />
+            <el-switch v-model="useOwnTransport" size="small" :disabled="locked" />
             <span class="hint">{{ $t("关闭时使用设置页里的全局传输参数；打开后可单独调整这个项目。") }}</span>
           </div>
         </div>
@@ -646,7 +660,7 @@ watch(project, () => {
           <div v-for="o in optims.filter((x) => x.group === 'frp')" :key="o.key" class="row">
             <label>{{ optimLabel(o) }}</label>
             <div class="ctl">
-              <el-switch v-if="o.kind === 'bool'" v-model="(transport as any)[o.key]" size="small" />
+              <el-switch v-if="o.kind === 'bool'" v-model="(transport as any)[o.key]" size="small" :disabled="locked" />
               <el-input-number
                 v-else
                 v-model="(transport as any)[o.key]"
@@ -697,7 +711,7 @@ watch(project, () => {
           <div v-for="o in osOptims" :key="o.key" class="row">
             <label>{{ optimLabel(o) }}</label>
             <div class="ctl">
-              <el-switch :model-value="!!rdpValues[o.key]" size="small" @change="(v: any) => toggleRdp(o, !!v)" />
+              <el-switch :model-value="!!rdpValues[o.key]" size="small" :disabled="locked" @change="(v: any) => toggleRdp(o, !!v)" />
               <span class="hint">{{ optimHint(o) }}</span>
             </div>
           </div>
@@ -714,7 +728,7 @@ watch(project, () => {
           <button class="btn sm" @click="cancelRaw">{{ $t("取消") }}</button>
           <button class="btn sm accent" :disabled="rawBusy" @click="saveRaw">{{ $t("保存原始配置") }}</button>
         </template>
-        <button v-else class="btn sm" @click="enterRaw"><AppIcon name="terminal" :size="12" />{{ $t("原始 TOML") }}</button>
+        <button v-else class="btn sm" :disabled="locked" @click="enterRaw"><AppIcon name="terminal" :size="12" />{{ $t("原始 TOML") }}</button>
       </div>
       <el-input
         v-if="rawMode"
@@ -728,6 +742,8 @@ watch(project, () => {
       <div v-if="rawMode" class="hint pad">
         {{ $t("保存前会做 TOML 语法校验；保存后该内容优先于表单，启动与服务都会使用它。") }}
       </div>
+    </div>
+
     </div>
 
     <el-dialog v-model="backupOpen" :title="$t('历史备份')" width="560px" align-center>
@@ -796,6 +812,27 @@ watch(project, () => {
   color: var(--text);
   font-size: var(--fs-2);
 }
+.lock-note {
+  border-color: color-mix(in srgb, var(--amber) 45%, transparent);
+  background: var(--amber-soft);
+}
+
+.cfg-lock[inert] {
+  opacity: 0.55;
+}
+
+.cfg-lock[inert] :deep(.el-input__wrapper),
+.cfg-lock[inert] :deep(.el-select__wrapper),
+.cfg-lock[inert] :deep(.el-textarea__inner) {
+  background: var(--bg-raised);
+  box-shadow: 0 0 0 1px var(--line) inset;
+}
+
+.cfg-lock[inert] :deep(.el-input__inner) {
+  color: var(--text-dim);
+  -webkit-text-fill-color: var(--text-dim);
+}
+
 .import-note {
   border-color: var(--accent-line);
   background: color-mix(in srgb, var(--accent) 8%, transparent);

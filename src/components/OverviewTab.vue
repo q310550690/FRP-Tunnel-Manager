@@ -51,6 +51,11 @@ const serviceId = computed(() => {
 /** 底部提示：托管与手动两种模式的行为完全不同 */
 const bottomHint = computed(() => {
   if (!p.value) return "";
+  if (p.value.state === "external") {
+    return translate("由本机其它 frpc 进程运行（{service}），隧道状态来自它的管理接口；本程序无法直接停止它。", {
+      service: store.externalService[p.value.id] || translate("外部进程"),
+    });
+  }
   if (p.value.serviceInstalled) {
     return translate("隧道由本机 {kind} 托管，{autostart}；异常退出会按 3 秒间隔重试。", {
       kind: translate(store.platformInfo.serviceKind),
@@ -58,6 +63,17 @@ const bottomHint = computed(() => {
     });
   }
   return translate("手动模式：由本程序拉起 frpc 进程，退出程序或点「停止」时隧道会断开。");
+});
+
+/** 运行方式：本程序进程 / 服务托管 / 外部进程 / 未运行 */
+const runMode = computed(() => {
+  const proj = p.value;
+  if (!proj) return "—";
+  if (store.externalRun[proj.id]) return translate("外部进程");
+  if (proj.serviceInstalled) return translate("服务托管");
+  if (proj.state === "running" || proj.state === "starting" || proj.state === "waiting")
+    return translate("手动进程");
+  return "—";
 });
 
 /** 最近一次真实错误（不是写死的文案） */
@@ -233,6 +249,10 @@ async function runDiag() {
         <div class="kv"><span>{{ $t("代理类型") }}</span><b class="mono up">{{ p.proxy.type }}</b></div>
         <div class="kv"><span>{{ $t("公网端口") }}</span><b class="mono">{{ p.proxy.remotePort ?? "—" }}</b></div>
         <div class="kv">
+          <span>{{ $t("运行方式") }}</span>
+          <b class="mono">{{ runMode }}</b>
+        </div>
+        <div class="kv">
           <span>{{ $t("服务器") }}</span>
           <b class="mono">{{ srv.addr ? `${srv.addr}:${srv.port}` : $t("未配置服务器") }}</b>
         </div>
@@ -269,13 +289,9 @@ async function runDiag() {
       <span class="mono err-text">{{ errorText }}</span>
       <button class="btn sm err-link" @click="store.select(p.id)">{{ $t("查看日志") }}</button>
     </div>
-    <div v-else-if="p.state === 'waiting'" class="warn-strip">
+    <div v-else-if="p.state === 'waiting' || p.state === 'starting'" class="warn-strip">
       <AppIcon name="warn" :size="14" />
-      {{
-        $t("frpc 已连上服务器，但本机 {addr} 还没有服务在监听，外部现在访问不到。", {
-          addr: `${p.proxy.localIP}:${p.proxy.localPort}`,
-        })
-      }}
+      {{ store.waitText(p) }}
     </div>
     <div v-else class="ok-strip">
       <AppIcon name="shield" :size="14" />
@@ -284,11 +300,19 @@ async function runDiag() {
 
     <el-dialog
       v-model="diagOpen"
-      :title="$t('一键诊断')"
       width="520px"
+      :show-close="false"
       align-center
       class="diag-dialog"
     >
+      <template #header>
+        <div class="dlg-head">
+          <div class="dlg-title">{{ $t("一键诊断") }}</div>
+          <button class="btn icon" @click="diagOpen = false">
+            <AppIcon name="close" :size="13" />
+          </button>
+        </div>
+      </template>
       <div v-if="diagBusy" class="diag-loading">{{ $t("正在检测服务器、端口与隧道…") }}</div>
       <template v-else-if="report">
         <div class="diag-summary" :class="{ bad: !report.ok }">
@@ -307,14 +331,38 @@ async function runDiag() {
         </div>
       </template>
       <template #footer>
-        <button class="btn" @click="runDiag">{{ $t("重新检测") }}</button>
-        <button class="btn accent" @click="diagOpen = false">{{ $t("关闭") }}</button>
+        <div class="dlg-foot">
+          <div class="btns">
+            <button class="btn" @click="diagOpen = false">{{ $t("关闭") }}</button>
+            <button class="btn accent" @click="runDiag">{{ $t("重新检测") }}</button>
+          </div>
+        </div>
       </template>
     </el-dialog>
   </div>
 </template>
 
 <style scoped>
+.dlg-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+}
+.dlg-title {
+  font-size: var(--fs-4);
+  font-weight: 600;
+}
+.dlg-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--sp-2);
+}
+.btns {
+  display: flex;
+  gap: var(--sp-2);
+}
 .addr-block {
   border: 1px solid var(--line);
   background: var(--bg-raised);
@@ -433,6 +481,8 @@ async function runDiag() {
 .kv {
   display: flex;
   align-items: center;
+  box-sizing: border-box;
+  min-height: 30px;
   justify-content: space-between;
   padding: var(--sp-1) var(--sp-2);
   font-size: var(--fs-2);

@@ -15,6 +15,8 @@ const color = computed(() => {
     case "starting":
     case "stopping":
       return "var(--amber)";
+    case "external":
+      return "var(--blue)";
     case "error":
       return "var(--red)";
     default:

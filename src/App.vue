@@ -30,8 +30,10 @@ const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window
 let unlistenWin: (() => void)[] = [];
 let saveTimer: number | undefined;
 
+let winReady = false;
+
 function scheduleSave() {
-  if (!inTauri) return;
+  if (!inTauri || !winReady) return;
   window.clearTimeout(saveTimer);
   saveTimer = window.setTimeout(() => void saveWindow(), 500);
 }
@@ -64,25 +66,52 @@ async function initWindowState() {
     const saved = store.windowState;
     if (saved) {
       try {
+        const w = Math.max(900, saved.w);
+        const h = Math.max(560, saved.h);
+        const [curPos, curSize] = await Promise.all([win.outerPosition(), win.outerSize()]);
+        // 只在尺寸确实不一致时才调整，避免每次启动都看到窗口跳一下
+        if (Math.abs(curSize.width - w) > 1 || Math.abs(curSize.height - h) > 1) {
+          await win.setSize(new PhysicalSize(w, h));
+        }
         // 显示器可能已经拔掉，坐标离谱时只恢复尺寸，保持系统默认位置
-        if (Math.abs(saved.x) < 20000 && Math.abs(saved.y) < 20000) {
+        if (
+          Math.abs(saved.x) < 20000 &&
+          Math.abs(saved.y) < 20000 &&
+          (Math.abs(curPos.x - saved.x) > 1 || Math.abs(curPos.y - saved.y) > 1)
+        ) {
           await win.setPosition(new PhysicalPosition(saved.x, saved.y));
         }
-        await win.setSize(new PhysicalSize(Math.max(900, saved.w), Math.max(560, saved.h)));
         if (saved.maximized) await win.maximize();
       } catch {
         /* 位置 / 尺寸恢复失败时保持默认窗口 */
       }
     }
     unlistenWin = [await win.onResized(scheduleSave), await win.onMoved(scheduleSave)];
+    winReady = true;
+    await win.show();
   } catch {
-    /* 忽略 */
+    /* 窗口 API 不可用时也要保证窗口可见 */
+    winReady = true;
+    try {
+      const { getCurrentWindow } = await import("@tauri-apps/api/window");
+      await getCurrentWindow().show();
+    } catch {
+      /* 忽略 */
+    }
   }
 }
 
 onMounted(() => {
   applyTheme();
   mq.addEventListener("change", applyTheme);
+  // 兜底：1.5 秒内没走到 show（比如 store 读取卡住），也把窗口显示出来
+  window.setTimeout(() => {
+    if (winReady || !inTauri) return;
+    winReady = true;
+    void import("@tauri-apps/api/window")
+      .then((m) => m.getCurrentWindow().show())
+      .catch(() => undefined);
+  }, 1500);
   // 读取上次保存的项目与设置（<exe>/config/store.json）
   void store.load().then(() => {
     void store.fetchReleases();

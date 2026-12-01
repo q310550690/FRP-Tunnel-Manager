@@ -42,7 +42,7 @@ Puts the [frp](https://github.com/fatedier/frp) client behind a graphical interf
 
 - Direct run: the app launches a `frpc` child process that stops when the app exits — handy for temporary debugging.
 - Service hosting: a Windows service (SCM), macOS LaunchAgent, or Linux systemd user unit; starts automatically at boot, restarts after a crash, and requires no separate nssm install.
-- Real status: polls the process, the service, and the frpc admin API to distinguish “Running / Starting / Local service not ready / Stopped / Error”, so a project whose frpc is up but whose tunnel is not connected is never reported as healthy.
+- Real status: polls the process, the service, and the frpc admin API to distinguish “Running / Starting / Waiting / Stopped / Error / External”, so a project whose frpc is up but whose tunnel is not connected is never reported as healthy.
 - Disconnect alerts: a system notification (with an optional sound) when a tunnel exits unexpectedly.
 
 ### Versions and import
@@ -51,7 +51,8 @@ Puts the [frp](https://github.com/fatedier/frp) client behind a graphical interf
 - Import an offline package: choose an `frpc` executable already on this machine and copy it into the version repository — that is all it takes to install it. If the same folder contains an `frpc.toml`, it is imported too.
 - Import project: projects imported from external files are marked “External import”, and Settings shows a dedicated “External import · referenced by N project(s)” row; you can also adopt one as a system version with one click (downloading the matching version first when needed).
 - Scan this PC: scans all drives for `frpc.toml` (including the C: drive, for up to 10 seconds), with checkbox selection for import and a manual folder picker; the entry point is in the sidebar empty state, the detail empty state, the Getting started guide, and the New project dialog.
-- External process: a project whose tunnel is already being run by another frpc process is detected and labeled “External process”, preventing duplicate starts or accidental stops.
+- External run: projects whose tunnel is already being run by another frpc process on this machine (including nssm-hosted Windows services) are detected and shown with a blue “External” state, preventing duplicate starts or accidental stops; they cannot be started, stopped, or installed as a service, and their config is read-only until you click “Convert to managed project” to take them over.
+- Upgrade protection: since 0.6.0, overwrite installs and uninstalls no longer delete the portable data (`config/`, `projects/`, `versions/`), and before an in-app update the app snapshots `config/` and `projects/` to `%TEMP%`, restoring them on the next start if they are missing.
 
 ### Troubleshooting and monitoring
 
@@ -125,12 +126,12 @@ A template only sets the initial fields and comments; every parameter can be cha
 |---|---|---|
 | Running | Green | frpc is connected to the server, and the local port behind the proxy is reachable |
 | Starting | Flashing yellow | The frpc process is up but has not connected to the server yet |
-| Local service not ready | Solid yellow | The tunnel is connected, but nothing is listening on the local proxy port, so it is not reachable from outside yet |
+| Waiting | Solid yellow | Three causes: frpc is up but has not connected to the server yet; the tunnel is connected but the local service is not up; or the local service is listening but frpc is not running. Hover for the specific reason |
 | Stopped | Gray | The process or service is not running |
 | Error | Red | Failed to start or exited unexpectedly; the overview shows the most recent real error |
-| External process | Gray badge | The tunnel is run by another frpc process on this machine; this app cannot start or stop it |
+| External | Blue badge | The tunnel is run by another frpc process on this machine; this app cannot start or stop it, install services, or change its config. Click “Convert to managed project” to take it over |
 
-“Local service not ready” is determined by a TCP probe against `localIP:localPort`; UDP / SUDP cannot be judged over TCP and are treated as ready. Probe results are cached for 3 seconds, and the state turns green automatically once the local service comes up.
+“Waiting” is determined by a TCP probe against `localIP:localPort`; UDP / SUDP cannot be judged over TCP and are treated as ready. Probe results are cached for 3 seconds, and the state turns green automatically once the local service comes up.
 
 ## Advanced features
 
@@ -162,7 +163,7 @@ All data lives in the program's own directory, so moving the whole folder is all
 
 - Nothing is written to `%APPDATA%` / `~/Library`, so uninstalling or migrating leaves no pile of hidden files behind.
 - Before an in-app update, `config/` and `projects/` are snapshotted to the system temp directory; if the config is missing when the app starts after installation, it is restored automatically.
-- Removing an externally imported project only takes it off the list and does not delete its original `frpc.toml`; it comes under this app's management only after you click “Use system frp version” to adopt it.
+- Removing an externally imported project only takes it off the list and does not delete its original `frpc.toml`; it comes under this app's management only after you click “Convert to managed project” to take it over (stop the external frpc process first if it is still running).
 - Export config: right-click a project to export a single `.frptm`; the Settings page can export / import the entire config as JSON.
 
 ## Building from source
@@ -205,8 +206,8 @@ Starting with 0.52, frp moved its config from YAML to TOML, changing both fields
 **Q: Do I need administrator rights to install a service on Windows?**
 Yes. Installing a Windows service and changing RDP group policies both require administrator rights, and the app will prompt you to restart with elevation when needed. macOS LaunchAgents and Linux systemd user units are user-level services and do not.
 
-**Q: Why does a tunnel show “Local service not ready”?**
-It means frpc has connected to the server, but no service is listening on `localIP:localPort` on this machine. Start the local service (for example Vite or RDP) and the next poll turns it green automatically.
+**Q: Why does a tunnel show “Waiting”?**
+Three cases: frpc is up but has not connected to the server yet; the tunnel is connected but nothing is listening on `localIP:localPort`; or the local service is listening but frpc is not running. Start whichever side is missing (the local service or frpc) and the next poll updates the state; hover over the state to see the specific reason.
 
 **Q: Why are there no traffic numbers?**
 frpc itself does not provide traffic statistics, only proxy status. The overview shows real TCP round-trip latency by default; today's traffic and live throughput are read from frps only after you enter the panel address and account under “Settings → frps panel”.
@@ -214,8 +215,8 @@ frpc itself does not provide traffic statistics, only proxy status. The overview
 **Q: Will update checks hit GitHub rate limits often?**
 No. By default it reads `latest.json` from the release first, which does not consume GitHub API quota; it falls back to the REST API only when that file is absent.
 
-**Q: Why does an imported project show “External import” and also “External process”?**
-“External import” means the config came from an external file, and deleting it only removes it from the list. If the tunnel is currently being run by another frpc process on this machine, “External process” is shown as well; this app cannot start or stop it, so you need to stop it through the corresponding service or terminal. Click “Use system frp version” to bring the project under this app's management.
+**Q: Why does an imported project show “External import” and sometimes “External”?**
+“External import” means the config came from an external file, and removing it only takes it off the list without touching the files on disk. If the tunnel is currently being run by another frpc process on this machine — including an nssm-hosted Windows service — a blue “External” is shown as well; starting, stopping, installing a service, and changing the config are then all locked, so stop the external process through its own service or terminal, or click “Convert to managed project” to let this app take it over (the config is written to `projects/<id>/frpc.toml` and the system frp version is used). On the Config tab the form, raw TOML, Save / Revert and switches are disabled, with a hint strip: “This project runs under an external frpc process, so its configuration can't be changed. Convert it to an internal project first to take it over.”
 
 ## License
 

@@ -336,7 +336,13 @@ pub fn stop_all(app: &AppHandle, state: &Procs) {
 
 /// 读取 frpc 管理接口的 /api/status（用于判断隧道是否真的连上）
 #[tauri::command]
-pub fn frpc_status(port: u16) -> Result<String, String> {
+pub async fn frpc_status(port: u16) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || frpc_status_sync(port))
+        .await
+        .unwrap_or_else(|e| Err(format!("状态查询被中断：{e}")))
+}
+
+fn frpc_status_sync(port: u16) -> Result<String, String> {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(std::time::Duration::from_millis(800))
         .timeout_read(std::time::Duration::from_millis(1200))

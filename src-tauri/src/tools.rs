@@ -54,7 +54,13 @@ pub struct BackupSave {
 
 /// 测量一次 TCP 连接耗时：能连上说明服务器可达（不代表 token / TLS 正确）
 #[tauri::command]
-pub fn tcp_probe(host: String, port: u16, timeout_ms: u64) -> ProbeResult {
+pub async fn tcp_probe(host: String, port: u16, timeout_ms: u64) -> ProbeResult {
+    tauri::async_runtime::spawn_blocking(move || tcp_probe_sync(host, port, timeout_ms))
+        .await
+        .unwrap_or_else(|e| ProbeResult { ok: false, ms: 0, detail: format!("探测被中断：{e}") })
+}
+
+fn tcp_probe_sync(host: String, port: u16, timeout_ms: u64) -> ProbeResult {
     let host = host.trim().trim_start_matches('[').trim_end_matches(']').to_string();
     if host.is_empty() || port == 0 {
         return ProbeResult { ok: false, ms: 0, detail: "服务器地址或端口为空".into() };
@@ -93,7 +99,13 @@ pub struct TlsProbe {
 }
 
 #[tauri::command]
-pub fn tls_probe(host: String, port: u16, timeout_ms: u64) -> TlsProbe {
+pub async fn tls_probe(host: String, port: u16, timeout_ms: u64) -> TlsProbe {
+    tauri::async_runtime::spawn_blocking(move || tls_probe_sync(host, port, timeout_ms))
+        .await
+        .unwrap_or_else(|e| TlsProbe { ok: false, ms: 0, detail: format!("探测被中断：{e}") })
+}
+
+fn tls_probe_sync(host: String, port: u16, timeout_ms: u64) -> TlsProbe {
     let host = host.trim().trim_start_matches('[').trim_end_matches(']').to_string();
     if host.is_empty() || port == 0 {
         return TlsProbe { ok: false, ms: 0, detail: "服务器地址或端口为空".into() };
@@ -168,7 +180,18 @@ pub fn tls_probe(host: String, port: u16, timeout_ms: u64) -> TlsProbe {
 
 /// 域名 / IP 解析：返回全部地址，失败时给出具体原因
 #[tauri::command]
-pub fn dns_resolve(host: String) -> DnsResult {
+pub async fn dns_resolve(host: String) -> DnsResult {
+    tauri::async_runtime::spawn_blocking(move || dns_resolve_sync(host))
+        .await
+        .unwrap_or_else(|e| DnsResult {
+            ok: false,
+            ms: 0,
+            addrs: Vec::new(),
+            detail: format!("解析被中断：{e}"),
+        })
+}
+
+fn dns_resolve_sync(host: String) -> DnsResult {
     let host = host.trim().to_string();
     if host.is_empty() {
         return DnsResult { ok: false, ms: 0, addrs: Vec::new(), detail: "服务器地址为空".into() };
@@ -201,7 +224,18 @@ pub fn dns_resolve(host: String) -> DnsResult {
 
 /// 本地端口是否已被占用（尝试连接 127.0.0.1:port），并尽量给出占用进程
 #[tauri::command]
-pub fn port_check(ip: String, port: u16) -> PortCheck {
+pub async fn port_check(ip: String, port: u16) -> PortCheck {
+    tauri::async_runtime::spawn_blocking(move || port_check_sync(ip, port))
+        .await
+        .unwrap_or_else(|e| PortCheck {
+            in_use: false,
+            known: false,
+            owner: None,
+            detail: format!("检测被中断：{e}"),
+        })
+}
+
+fn port_check_sync(ip: String, port: u16) -> PortCheck {
     if port == 0 {
         return PortCheck { in_use: false, known: true, owner: None, detail: "未填写端口".into() };
     }
@@ -243,7 +277,19 @@ pub fn port_check(ip: String, port: u16) -> PortCheck {
 /// 读取 frps 面板里某个代理的今日流量（需要面板地址 + 账号密码）
 /// 返回面板原始 JSON，由前端解析 todayTrafficIn / todayTrafficOut / curConns
 #[tauri::command]
-pub fn frps_proxy_stats(
+pub async fn frps_proxy_stats(
+    addr: String,
+    port: u16,
+    user: String,
+    password: String,
+    kind: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || frps_proxy_stats_sync(addr, port, user, password, kind))
+        .await
+        .unwrap_or_else(|e| Err(format!("请求被中断：{e}")))
+}
+
+fn frps_proxy_stats_sync(
     addr: String,
     port: u16,
     user: String,
@@ -595,8 +641,11 @@ pub fn paths_info() -> Result<PathsInfo, String> {
 }
 
 /// 找出本机正在运行、但不是本程序拉起的 frpc 进程。
-/// 通过进程命令行里的 `-c <配置>` 读取配置文件，匹配服务器地址与代理名，
-/// 供「外部导入」的项目判断自己其实是否已经在运行。
+/// 两条路径：
+/// ① 命令行里带 `-c <配置>` 的普通进程；
+/// ② 由 Windows 服务（例如 nssm 托管）拉起的 frpc —— 这类进程的
+///    CommandLine 在普通权限下读不到，改从服务注册表 Parameters 里
+///    取 Application / AppParameters / AppDirectory，再读配置。
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct ExternalFrpc {
@@ -606,63 +655,181 @@ pub struct ExternalFrpc {
     pub server_port: u16,
     pub proxy_names: Vec<String>,
     pub admin_port: Option<u16>,
+    pub service: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct FrpcProc {
+    pid: u32,
+    parent: u32,
+    cmd: String,
+}
+
+#[derive(Clone, Debug)]
+struct FrpcService {
+    name: String,
+    running: bool,
+    pid: u32,
+    app: String,
+    args: String,
+    dir: String,
+    pathname: String,
 }
 
 #[tauri::command]
-pub fn find_external_frpc() -> Vec<ExternalFrpc> {
-    let mut out = Vec::new();
-    for (pid, cmd) in frpc_processes() {
-        if let Some(item) = external_from(pid, &cmd) {
-            out.push(item);
+pub async fn find_external_frpc() -> Vec<ExternalFrpc> {
+    tauri::async_runtime::spawn_blocking(find_external_frpc_sync)
+        .await
+        .unwrap_or_default()
+}
+
+fn find_external_frpc_sync() -> Vec<ExternalFrpc> {
+    let procs = frpc_processes();
+    let services = frpc_services_cached();
+    let mut out: Vec<ExternalFrpc> = Vec::new();
+    let mut seen: HashSet<u32> = HashSet::new();
+    for p in &procs {
+        if p.cmd.trim().is_empty() {
+            continue;
+        }
+        if let Some(item) = external_from(p.pid, &p.cmd, None, None) {
+            if seen.insert(p.pid) {
+                out.push(item);
+            }
+        }
+    }
+    for s in &services {
+        if !s.running {
+            continue;
+        }
+        let child = procs.iter().find(|p| p.parent == s.pid);
+        let pid = child.map(|c| c.pid).unwrap_or(s.pid);
+        if seen.contains(&pid) {
+            continue;
+        }
+        let cmd = if s.app.trim().is_empty() {
+            s.pathname.clone()
+        } else if s.args.trim().is_empty() {
+            s.app.clone()
+        } else {
+            format!("{} {}", s.app, s.args)
+        };
+        let base = if s.dir.trim().is_empty() { None } else { Some(s.dir.as_str()) };
+        if let Some(item) = external_from(pid, &cmd, base, Some(s.name.clone())) {
+            if seen.insert(pid) {
+                out.push(item);
+            }
         }
     }
     out
 }
 
 #[cfg(windows)]
-fn frpc_processes() -> Vec<(u32, String)> {
+/// 服务列表 30 秒缓存：每次轮询都枚举服务 + 读注册表太慢
+fn frpc_services_cached() -> Vec<FrpcService> {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    static CACHE: OnceLock<Mutex<Option<(Instant, Vec<FrpcService>)>>> = OnceLock::new();
+    let cell = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cell.lock() {
+        if let Some((at, list)) = guard.as_ref() {
+            if at.elapsed() < Duration::from_secs(30) {
+                return list.clone();
+            }
+        }
+    }
+    let fresh = frpc_services();
+    if let Ok(mut guard) = cell.lock() {
+        *guard = Some((Instant::now(), fresh.clone()));
+    }
+    fresh
+}
+
+fn frpc_processes() -> Vec<FrpcProc> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let script = "$ErrorActionPreference='SilentlyContinue'; Get-CimInstance Win32_Process -Filter \"Name like 'frpc%'\" | ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }";
+    let script = "$ErrorActionPreference='SilentlyContinue'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-CimInstance Win32_Process -Filter \"Name like 'frpc%'\" | ForEach-Object { \"$($_.ProcessId)`t$($_.ParentProcessId)`t$($_.CommandLine)\" }";
     let out = std::process::Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .creation_flags(CREATE_NO_WINDOW)
         .output();
     let Ok(out) = out else { return Vec::new() };
-    let text = String::from_utf8_lossy(&out.stdout);
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
     let mut list = Vec::new();
     for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() {
+        let line = line.trim_end_matches('\r');
+        if line.trim().is_empty() {
             continue;
         }
-        if let Some((pid, cmd)) = line.split_once('\t') {
-            if let Ok(pid) = pid.trim().parse::<u32>() {
-                list.push((pid, cmd.trim().to_string()));
-            }
-        }
+        let mut parts = line.splitn(3, '\t');
+        let (Some(pid), Some(parent)) = (parts.next(), parts.next()) else { continue };
+        let (Ok(pid), Ok(parent)) = (pid.trim().parse::<u32>(), parent.trim().parse::<u32>()) else {
+            continue;
+        };
+        let cmd = parts.next().unwrap_or_default().trim().to_string();
+        list.push(FrpcProc { pid, parent, cmd });
     }
     list
 }
 
 #[cfg(not(windows))]
-fn frpc_processes() -> Vec<(u32, String)> {
-    let out = std::process::Command::new("ps").args(["-axo", "pid=,command="]).output();
+fn frpc_processes() -> Vec<FrpcProc> {
+    let out = std::process::Command::new("ps").args(["-axo", "pid=,ppid=,command="]).output();
     let Ok(out) = out else { return Vec::new() };
-    let text = String::from_utf8_lossy(&out.stdout);
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
     let mut list = Vec::new();
     for line in text.lines() {
         let line = line.trim();
-        if line.is_empty() || !line.contains("frpc") || !line.contains(" -c ") {
+        if line.is_empty() || !line.contains("frpc") {
             continue;
         }
-        if let Some((pid, cmd)) = line.split_once(char::is_whitespace) {
-            if let Ok(pid) = pid.trim().parse::<u32>() {
-                list.push((pid, cmd.trim().to_string()));
-            }
-        }
+        let mut it = line.split_whitespace();
+        let (Some(pid), Some(ppid)) = (it.next(), it.next()) else { continue };
+        let (Ok(pid), Ok(parent)) = (pid.parse::<u32>(), ppid.parse::<u32>()) else { continue };
+        let cmd = it.collect::<Vec<_>>().join(" ");
+        list.push(FrpcProc { pid, parent, cmd });
     }
     list
+}
+
+#[cfg(windows)]
+fn frpc_services() -> Vec<FrpcService> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let script = "$ErrorActionPreference='SilentlyContinue'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-CimInstance Win32_Service | ForEach-Object { $n=$_.Name; $p=Get-ItemProperty \"HKLM:\\SYSTEM\\CurrentControlSet\\Services\\$n\\Parameters\" -ErrorAction SilentlyContinue; $app=$p.Application; if (($app -like '*frpc*') -or ($_.PathName -like '*frpc*')) { \"$($_.State)`t$($_.ProcessId)`t$app`t$($p.AppParameters)`t$($p.AppDirectory)`t$n`t$($_.PathName)\" } }";
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    let Ok(out) = out else { return Vec::new() };
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let mut list = Vec::new();
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.trim().is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = line.splitn(7, '\t').collect();
+        if parts.len() < 7 {
+            continue;
+        }
+        let Ok(pid) = parts[1].trim().parse::<u32>() else { continue };
+        list.push(FrpcService {
+            running: parts[0].trim().eq_ignore_ascii_case("Running"),
+            pid,
+            app: parts[2].trim().to_string(),
+            args: parts[3].trim().to_string(),
+            dir: parts[4].trim().to_string(),
+            name: parts[5].trim().to_string(),
+            pathname: parts[6].trim().to_string(),
+        });
+    }
+    list
+}
+
+#[cfg(not(windows))]
+fn frpc_services() -> Vec<FrpcService> {
+    Vec::new()
 }
 
 fn cmdline_config(cmd: &str) -> Option<String> {
@@ -698,32 +865,51 @@ fn cmdline_config(cmd: &str) -> Option<String> {
     None
 }
 
-/// 读 frpc 配置：绝对路径直接读；相对路径时进程的当前目录未知，
-/// 沿本程序 exe 的上级目录逐级尝试（开发时 exe 在 target/debug，配置文件常在仓库根目录）。
-fn read_frpc_config(path: &str) -> Option<String> {
+/// 读 frpc 配置并尽量返回绝对路径。
+/// 绝对路径直接读；相对路径先按服务的工作目录（AppDirectory）拼，
+/// 再沿本程序 exe 的上级目录逐级尝试。
+fn load_frpc_config(path: &str, base_dir: Option<&str>) -> Option<(String, String)> {
     let p = Path::new(path);
     if let Ok(text) = std::fs::read_to_string(p) {
-        return Some(text);
+        let abs = std::fs::canonicalize(p)
+            .map(|x| {
+                let s = x.to_string_lossy().to_string();
+                s.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(s)
+            })
+            .unwrap_or_else(|_| path.to_string());
+        return Some((text, abs));
     }
     if !p.is_relative() {
         return None;
+    }
+    if let Some(base) = base_dir {
+        let joined = Path::new(base).join(p);
+        if let Ok(text) = std::fs::read_to_string(&joined) {
+            return Some((text, joined.to_string_lossy().to_string()));
+        }
     }
     let mut dir = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf));
     for _ in 0..4 {
         let Some(d) = dir else { break };
-        if let Ok(text) = std::fs::read_to_string(d.join(p)) {
-            return Some(text);
+        let joined = d.join(p);
+        if let Ok(text) = std::fs::read_to_string(&joined) {
+            return Some((text, joined.to_string_lossy().to_string()));
         }
         dir = d.parent().map(Path::to_path_buf);
     }
     None
 }
 
-fn external_from(pid: u32, cmd: &str) -> Option<ExternalFrpc> {
+fn external_from(
+    pid: u32,
+    cmd: &str,
+    base_dir: Option<&str>,
+    service: Option<String>,
+) -> Option<ExternalFrpc> {
     let config_path = cmdline_config(cmd)?;
-    let text = read_frpc_config(&config_path)?;
+    let (text, resolved) = load_frpc_config(&config_path, base_dir)?;
     let root: toml::Value = text.parse().ok()?;
     let common = root.get("common");
     let server_addr = root
@@ -761,11 +947,12 @@ fn external_from(pid: u32, cmd: &str) -> Option<ExternalFrpc> {
         .map(|p| p as u16);
     Some(ExternalFrpc {
         pid,
-        config_path,
+        config_path: resolved,
         server_addr,
         server_port: server_port as u16,
         proxy_names,
         admin_port,
+        service,
     })
 }
 

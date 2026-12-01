@@ -35,9 +35,10 @@ export function optimHint(item: OptimItem): string {
 
 const STATE_KEYS: Record<ServiceState, string> = {
   running: "运行中",
-  waiting: "本地未起",
+  waiting: "等待中",
+  external: "外部运行",
   stopped: "已停止",
-  starting: "启动中",
+  starting: "等待中",
   stopping: "停止中",
   error: "错误",
   "not-installed": "未安装",

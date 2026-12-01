@@ -1,6 +1,7 @@
 export type ServiceState =
   | "running"
   | "waiting"
+  | "external"
   | "stopped"
   | "starting"
   | "stopping"
@@ -86,6 +87,8 @@ export interface Project {
   notes?: string;
   /** 由外部文件（.frptm / frpc.toml）导入而来，其版本可标为「外部导入」 */
   imported?: boolean;
+  /** 导入来源的 frpc.toml 绝对路径，用来避免同一个配置被重复导入 */
+  origin?: string;
 }
 
 export type FieldKind = "text" | "number" | "password";
@@ -409,4 +412,6 @@ export interface ExternalFrpc {
   serverPort: number;
   proxyNames: string[];
   adminPort: number | null;
+  /** 该 frpc 由哪个 Windows 服务托管（nssm 等），直接拉起进程时为 null */
+  service?: string | null;
 }

@@ -281,11 +281,12 @@ async function importPackage() {
       type: "success",
       duration: 2400,
     });
-    if (r.projects) {
+    if (r.toml) {
       ElMessage({
-        message: t("已同时导入 {count} 个项目", { count: r.projects }),
-        type: "success",
-        duration: 2600,
+        message: t("同目录的 frpc.toml 未自动导入；需要的话用「扫描本机」导入，避免重复建项目"),
+        type: "info",
+        duration: 4200,
+        showClose: true,
       });
     }
   } catch (e) {

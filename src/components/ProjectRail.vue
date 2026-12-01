@@ -206,6 +206,48 @@ function viewLog() {
   closeMenu();
 }
 /** 右键菜单删除：与详情面板确认口径一致，服务托管的项目需先卸载服务 */
+/** 进程/服务在跑的状态（含本程序拉起与外部进程） */
+function live(p: Project): boolean {
+  return (
+    p.state === "running" ||
+    p.state === "starting" ||
+    p.state === "waiting" ||
+    p.state === "external"
+  );
+}
+
+/** 已经连上、可以停止/重启的状态 */
+function runningNow(p: Project): boolean {
+  return p.state === "running" || p.state === "waiting" || p.state === "external";
+}
+
+/** 外部进程运行的项目：确认后收编为本程序管理的内部项目 */
+async function adoptExternal() {
+  const p = menu.value?.p;
+  if (!p) return;
+  closeMenu();
+  const target = store.defaultVersion || store.versions[0] || "";
+  if (!target) {
+    ElMessage.warning(t("请先在设置里安装并指定一个 frp 版本"));
+    return;
+  }
+  try {
+    await ElMessageBox.confirm(
+      t("转为内部项目后，本程序会接管这份配置（写入 projects/{id}/frpc.toml，并使用系统 frp 版本 {version}）。外部 frpc 进程如果还在运行，请先手动停止，否则两边会重复转发。", { id: p.id, version: target }),
+      t("转为内部项目"),
+      { confirmButtonText: t("转为内部项目"), cancelButtonText: t("取消"), type: "info" },
+    );
+  } catch {
+    return;
+  }
+  try {
+    await store.adoptImportedProject(p.id, target);
+    ElMessage.success(t("已转为内部项目"));
+  } catch (e) {
+    ElMessage.error(String(e).replace(/^Error:\s*/, ""));
+  }
+}
+
 async function removeProject() {
   const p = menu.value?.p;
   if (!p) return;
@@ -216,16 +258,18 @@ async function removeProject() {
   }
   const name = p.proxy.name || p.name;
   // 外部导入的项目只是从列表移除，磁盘上的 frpc.toml / 日志属于外部文件，收编后才归本程序管理
-  const message = p.imported
-    ? p.state === "running" || p.state === "waiting"
+  const message = p.state === "external"
+    ? t("「{name}」由本机外部 frpc 进程运行，移除只是从列表移除，不会停止该进程，也不会删除磁盘上的文件。", { name })
+    : p.imported
+    ? runningNow(p)
       ? t("删除「{name}」只是把它从列表移除，不会删除导入的 frpc.toml 与日志文件。项目正在运行，删除前会先停止。", { name })
       : t("删除「{name}」只是把它从列表移除，不会删除导入的 frpc.toml 与日志文件。", { name })
-    : p.state === "running" || p.state === "waiting"
+    : runningNow(p)
       ? t("删除「{name}」后，本地的 frpc.toml 与运行日志会一并删除，且无法恢复。项目正在运行，删除前会先停止。", { name })
       : t("删除「{name}」后，本地的 frpc.toml 与运行日志会一并删除，且无法恢复。", { name });
   try {
-    await ElMessageBox.confirm(message, p.imported ? t("移除项目") : t("删除项目"), {
-      confirmButtonText: p.imported ? t("移除") : t("删除"),
+    await ElMessageBox.confirm(message, p.imported || p.state === "external" ? t("移除项目") : t("删除项目"), {
+      confirmButtonText: p.imported || p.state === "external" ? t("移除") : t("删除"),
       cancelButtonText: t("取消"),
       type: "warning",
       confirmButtonClass: "el-button--danger",
@@ -288,7 +332,10 @@ onBeforeUnmount(() => {
         <div class="meta">
           <div class="line-1">
             <span class="name">{{ p.proxy.name || p.name }}</span>
-            <span class="state">
+            <span
+              class="state"
+              :title="p.state === 'waiting' || p.state === 'starting' ? store.waitText(p) : undefined"
+            >
               <LedDot :state="p.state" :size="6" :pulse="false" />
               {{ stateLabel(p.state) }}
             </span>
@@ -324,26 +371,31 @@ onBeforeUnmount(() => {
     <Teleport to="body">
       <div v-if="menu" class="ctx-backdrop" @mousedown="closeMenu" @contextmenu.prevent="closeMenu" />
       <div v-if="menu" class="ctx-menu" :style="{ left: menu.x + 'px', top: menu.y + 'px' }" @mousedown.stop>
-        <button
-          class="ctx-item"
-          :disabled="menu.p.state === 'running' || menu.p.state === 'starting' || menu.p.state === 'waiting'"
-          @click="runAction('start')"
-        >
-          <AppIcon name="play" :size="13" />{{ $t("启动") }}
-        </button>
-        <button
-          class="ctx-item"
-          :disabled="menu.p.state !== 'running' && menu.p.state !== 'starting' && menu.p.state !== 'waiting'"
-          @click="runAction('stop')"
-        >
-          <AppIcon name="stop" :size="13" />{{ $t("停止") }}
-        </button>
-        <button
-          class="ctx-item"
-          :disabled="menu.p.state !== 'running' && menu.p.state !== 'waiting'"
-          @click="runAction('restart')"
-        >
-          <AppIcon name="restart" :size="13" />{{ $t("重启") }}
+        <template v-if="menu.p.state !== 'external'">
+          <button
+            class="ctx-item"
+            :disabled="live(menu.p)"
+            @click="runAction('start')"
+          >
+            <AppIcon name="play" :size="13" />{{ $t("启动") }}
+          </button>
+          <button
+            class="ctx-item"
+            :disabled="!live(menu.p)"
+            @click="runAction('stop')"
+          >
+            <AppIcon name="stop" :size="13" />{{ $t("停止") }}
+          </button>
+          <button
+            class="ctx-item"
+            :disabled="!runningNow(menu.p)"
+            @click="runAction('restart')"
+          >
+            <AppIcon name="restart" :size="13" />{{ $t("重启") }}
+          </button>
+        </template>
+        <button v-else class="ctx-item" @click="adoptExternal">
+          <AppIcon name="adopt" :size="13" />{{ $t("转为内部项目") }}
         </button>
         <div class="ctx-sep" />
         <button class="ctx-item" @click="renameProject">

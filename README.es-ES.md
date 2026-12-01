@@ -42,16 +42,16 @@ Pon el cliente [frp](https://github.com/fatedier/frp) dentro de una interfaz gr�
 
 - Ejecución directa: el programa lanza un subproceso de `frpc` que se detiene al cerrar la aplicación; ideal para pruebas temporales.
 - Servicio del sistema: servicio de Windows (SCM), LaunchAgent de macOS y unidad de usuario systemd de Linux; inicio automático al arrancar, reinicio automático tras un fallo y sin necesidad de instalar nssm.
-- Estado real: se consultan el proceso, el servicio y la interfaz de administración de frpc para distinguir «En ejecución / Iniciando / Local detenido / Detenido / Error», sin dar por bueno un proyecto en el que frpc está levantado pero el túnel no está conectado.
+- Estado real: se consultan el proceso, el servicio y la interfaz de administración de frpc para distinguir «En ejecución / En espera / Detenido / Error / Externo», sin dar por bueno un proyecto en el que frpc está levantado pero el túnel no está conectado.
 - Aviso de desconexión: cuando el túnel termina de forma anómala se envía una notificación del sistema (con sonido opcional).
 
 ### Versiones e importación
 
 - Repositorio de versiones de frp: obtiene la lista real de versiones desde GitHub Releases y permite descargar e instalar, establecer como predeterminada y eliminar con un clic; la descarga admite prefijos de espejo y proxy HTTP.
 - Importar paquete sin conexión: elige un ejecutable `frpc` ya presente en el equipo y copiarlo al repositorio de versiones equivale a instalarlo; si en el mismo directorio hay un `frpc.toml`, también se importa.
-- Importar proyecto: los proyectos importados desde archivos externos se marcan como «Importado externamente»; en la configuración aparece una fila independiente «Importado externamente · N proyectos referenciados» y se pueden adoptar como versión del sistema con un clic (descargando antes la versión correspondiente si es necesario).
+- Importar proyecto: los proyectos importados desde archivos externos se marcan como «Importación externa»; en la configuración aparece una fila independiente «Importación externa · Referenciado por N proyecto(s)» y se pueden adoptar como proyecto gestionado con un clic (descargando antes la versión correspondiente si es necesario).
 - Escanear el equipo: escanea todo el disco en busca de `frpc.toml` (incluida la unidad C, máximo 10 segundos); permite seleccionar los que se importan o elegir una carpeta manualmente; la entrada está en el estado vacío de la barra lateral, el estado vacío del detalle, la guía para principiantes y el diálogo de nuevo proyecto.
-- Procesos externos: los proyectos cuyo túnel ya está siendo ejecutado por otro proceso frpc se detectan automáticamente y se muestran como «Proceso externo», para evitar iniciarlos dos veces o detenerlos por error.
+- Externo: los proyectos cuyo túnel ya está siendo ejecutado por otro proceso frpc del equipo (incluidos los servicios nssm) se detectan automáticamente y se muestran con la etiqueta azul «Externo», para evitar iniciarlos dos veces o detenerlos por error; en estos proyectos no se puede iniciar ni detener, no se puede instalar el servicio, la configuración es de solo lectura y, para asumirlos, se pulsa «Convertir en proyecto gestionado».
 
 ### Diagnóstico y monitoreo
 
@@ -125,12 +125,12 @@ La plantilla solo define los campos y comentarios iniciales; una vez creado, tod
 |---|---|---|
 | En ejecución | Verde | frpc está conectado al servidor y el puerto de destino del proxy local es accesible |
 | Iniciando | Amarillo intermitente | El proceso frpc está activo, pero aún no se ha conectado al servidor |
-| Local detenido | Amarillo fijo | El túnel está conectado, pero no hay ningún servicio escuchando en el puerto del proxy local, por lo que de momento no se puede acceder desde fuera |
+| En espera | Amarillo fijo | Tres motivos: frpc está arrancado pero aún no se ha conectado al servidor; el túnel está conectado pero el servicio local no está arrancado; o el servicio local está escuchando pero frpc no está arrancado. Pasa el ratón para ver el motivo concreto |
 | Detenido | Gris | El proceso o servicio no está en ejecución |
 | Error | Rojo | Falló el inicio o terminó de forma anómala; el resumen muestra el último error real |
-| Proceso externo | Etiqueta gris | El túnel de este proyecto lo ejecuta otro proceso frpc del equipo y este programa no puede iniciarlo ni detenerlo |
+| Externo | Etiqueta azul | El túnel de este proyecto lo ejecuta otro proceso frpc del equipo; esta aplicación no puede iniciarlo ni detenerlo, ni cambiar su configuración, y se puede asumir con «Convertir en proyecto gestionado» |
 
-«Local detenido» se comprueba con una sonda TCP sobre `localIP:localPort`; UDP / SUDP no se puede determinar por TCP y se considera listo. El resultado de la sonda se cachea 3 segundos y, en cuanto el servicio local arranca, el estado pasa a verde automáticamente.
+«En espera» se comprueba con una sonda TCP sobre `localIP:localPort`; UDP / SUDP no se puede determinar por TCP y se considera listo. El resultado de la sonda se cachea 3 segundos y, en cuanto el servicio local arranca, el estado pasa a verde automáticamente.
 
 ## Funciones avanzadas
 
@@ -161,8 +161,9 @@ Todos los datos se guardan en el directorio del programa; basta con copiar la ca
 ```
 
 - No escribe en `%APPDATA%` / `~/Library`; desinstalar o migrar no deja un montón de archivos ocultos.
+- Protección de actualización (0.6.0): la instalación por sobrescritura y la desinstalación ya no borran los datos portables (`config/`, `projects/`, `versions/`); antes de las actualizaciones internas se toma una instantánea y, si al arrancar falta la configuración, se restaura automáticamente.
 - Antes de una actualización dentro de la aplicación se copian `config/` y `projects/` a un directorio temporal del sistema; si al arrancar tras la instalación falta la configuración, se restaura automáticamente.
-- Los proyectos importados externamente solo se quitan de la lista, sin borrar su `frpc.toml` original; pasan a gestionarse por este programa cuando se pulsa «Usar la versión de frp del sistema».
+- Los proyectos importados externamente solo se quitan de la lista, sin borrar su `frpc.toml` original; pasan a gestionarse por este programa cuando se pulsa «Convertir en proyecto gestionado» (si el frpc externo sigue en marcha, hay que detenerlo antes).
 - Exportar configuración: con el botón derecho en un proyecto se exporta un único `.frptm`; la página de configuración permite exportar / importar toda la configuración en JSON.
 
 ## Compilar desde el código fuente
@@ -205,8 +206,8 @@ Desde 0.52 frp cambió la configuración de YAML a TOML y cambiaron tanto los ca
 **P: ¿Hace falta ser administrador para instalar el servicio en Windows?**
 Sí. Tanto instalar el servicio de Windows como modificar las directivas de grupo RDP requieren permisos de administrador, y el programa pedirá reiniciar con permisos elevados cuando sea necesario; el LaunchAgent de macOS y la unidad de usuario systemd de Linux son servicios de usuario y no lo necesitan.
 
-**P: ¿Por qué el túnel muestra «Local detenido»?**
-Significa que frpc ya está conectado al servidor, pero no hay ningún servicio escuchando en `localIP:localPort` del equipo. Inicia el servicio local (por ejemplo Vite o RDP) y en el siguiente sondeo el estado pasará a verde automáticamente.
+**P: ¿Por qué el túnel muestra «En espera»?**
+Hay tres casos: ① frpc ha arrancado pero aún no se ha conectado al servidor; ② el túnel está conectado pero no hay ningún servicio escuchando en `localIP:localPort` del equipo; ③ el servicio local está escuchando pero frpc no ha arrancado. Inicia la parte que falte (el servicio local o frpc) y en el siguiente sondeo el estado se actualizará automáticamente; al pasar el ratón por encima se ve el motivo concreto.
 
 **P: ¿Por qué no hay cifras de tráfico?**
 frpc no ofrece estadísticas de tráfico, solo el estado de los proxies. El resumen muestra por defecto la latencia TCP real de ida y vuelta; solo después de indicar la dirección y la cuenta del panel en «Configuración → Panel de frps» se leen de frps el tráfico del día y la velocidad en tiempo real.
@@ -214,8 +215,8 @@ frpc no ofrece estadísticas de tráfico, solo el estado de los proxies. El resu
 **P: ¿La comprobación de actualizaciones provocará limitaciones de GitHub con frecuencia?**
 No. Por defecto se lee primero el `latest.json` de la release, sin consumir cuota de la API de GitHub; solo si ese archivo no existe se recurre a la API REST.
 
-**P: ¿Por qué un proyecto importado muestra «Importado externamente» y también «Proceso externo»?**
-«Importado externamente» indica que la configuración proviene de un archivo externo y que al eliminarlo solo se quita de la lista; si ese túnel lo está ejecutando otro proceso frpc del equipo, se muestra además «Proceso externo», y en ese caso este programa no puede iniciarlo ni detenerlo: hay que detenerlo en el servicio o la terminal correspondiente. Pulsa «Usar la versión de frp del sistema» para adoptar el proyecto y que lo gestione este programa.
+**P: ¿Por qué un proyecto importado muestra «Importación externa» y, a veces, también «Externo»?**
+«Importación externa» indica que la configuración proviene de un archivo externo y que, al eliminarlo, solo se quita de la lista, sin borrar los archivos del disco. Si ese túnel lo está ejecutando otro proceso frpc del equipo (incluidos los servicios nssm de Windows), se muestra además la etiqueta azul «Externo»: no se puede iniciar ni detener, no se puede instalar el servicio y la página de configuración queda en solo lectura. El formulario, los botones de guardar / revertir, el TOML original y los conmutadores están deshabilitados, con el aviso «Este proyecto se ejecuta con un proceso frpc externo, así que su configuración no se puede modificar. Conviértelo en proyecto interno para asumirlo.» en la parte superior; el aviso «Importación externa · FRP incluido» incluye el botón «Convertir en proyecto gestionado». Hay que detener el proceso externo en el servicio o la terminal correspondiente, o pulsar «Convertir en proyecto gestionado» para que esta aplicación asuma el proyecto (al convertirlo, la configuración se escribe en `projects/<id>/frpc.toml` y se usa la versión de frp del sistema).
 
 ## Licencia
 

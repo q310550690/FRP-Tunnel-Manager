@@ -6,6 +6,7 @@ import { t } from "@/i18n";
 import AppIcon from "./AppIcon.vue";
 
 const store = useAppStore();
+const logPath = computed(() => (store.selectedId ? `./projects/${store.selectedId}/frpc.log` : ""));
 type Level = "all" | "info" | "warn" | "error";
 const level = ref<Level>("all");
 const q = ref("");
@@ -124,6 +125,10 @@ async function copyLog() {
 <template>
   <div ref="root" class="logs-wrap">
     <div class="logs-bar">
+      <div class="log-head">
+        <span class="label">{{ $t("运行日志") }}</span>
+        <span class="hint mono" :title="logPath">{{ logPath }}</span>
+      </div>
       <div class="chips">
         <button class="chip" :class="{ on: level === 'all' }" @click="level = 'all'">
           {{ $t("全部") }}<span class="num mono">{{ counts.all }}</span>
@@ -187,12 +192,27 @@ async function copyLog() {
   position: sticky;
   top: 0;
   z-index: 2;
+  height: 34px;
+  flex: none;
   display: flex;
   align-items: center;
   gap: var(--sp-2);
-  padding: var(--sp-1) var(--sp-2);
+  padding: 0 var(--sp-2);
   background: var(--bg-raised);
   border-bottom: 1px solid var(--line);
+}
+.log-head {
+  display: flex;
+  align-items: baseline;
+  gap: var(--sp-1);
+  flex: 0 1 auto;
+  min-width: 0;
+  margin-right: var(--sp-1);
+}
+.log-head .hint {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .chips {
   display: flex;
@@ -237,7 +257,7 @@ async function copyLog() {
   display: flex;
   align-items: center;
   gap: 5px;
-  height: 24px;
+  height: 22px;
   padding: 0 7px;
   color: var(--text-faint);
   background: var(--bg-panel);

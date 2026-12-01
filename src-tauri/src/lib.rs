@@ -14,7 +14,13 @@ use std::collections::HashMap;
 use tauri::Manager;
 
 #[tauri::command]
-fn is_elevated() -> bool {
+async fn is_elevated() -> bool {
+    tauri::async_runtime::spawn_blocking(is_elevated_sync)
+        .await
+        .unwrap_or(false)
+}
+
+fn is_elevated_sync() -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -284,7 +290,7 @@ pub fn verify_service(out_path: &str) {
         }
     };
 
-    let elevated = is_elevated();
+    let elevated = is_elevated_sync();
     push(
         &mut steps,
         "is-elevated",
@@ -372,7 +378,8 @@ pub fn run() {
         .manage(proc::Procs::default())
         .setup(|_app| {
             // 如果上次是在应用内升级、且安装程序清空了程序目录，这里把快照还原回来。
-            update::restore_after_upgrade();
+            // 放到后台线程，避免拷贝大目录时阻塞窗口创建（表现为「启动未响应」）。
+            std::thread::spawn(update::restore_after_upgrade);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

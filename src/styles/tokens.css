@@ -35,6 +35,10 @@
   --red: #ff9494;
   --red-soft: rgba(255, 148, 148, 0.14);
   --red-line: rgba(255, 148, 148, 0.42);
+  /* 外部运行：由本程序之外的 frpc 在跑，只能看、不能停 */
+  --blue: #7cb2ff;
+  --blue-soft: rgba(124, 178, 255, 0.12);
+  --blue-line: rgba(124, 178, 255, 0.42);
 
   /* ---- 三档间距 ---- */
   --sp-1: 6px;
@@ -96,6 +100,9 @@ html[data-theme="light"] {
   --red: #dc2626;
   --red-soft: rgba(220, 38, 38, 0.1);
   --red-line: rgba(220, 38, 38, 0.42);
+  --blue: #2563eb;
+  --blue-soft: rgba(37, 99, 235, 0.1);
+  --blue-line: rgba(37, 99, 235, 0.42);
 }
 
 /* Element Plus 变量对齐（主色 = 主题绿，深色/浅色共用同一套映射）
@@ -298,6 +305,16 @@ body {
   color: var(--accent);
   border-color: var(--accent-line);
   background: var(--accent-soft);
+}
+.tag.info {
+  color: var(--blue);
+  border-color: var(--blue-line);
+  background: var(--blue-soft);
+}
+.tag.warn {
+  color: var(--amber);
+  border-color: color-mix(in srgb, var(--amber) 45%, transparent);
+  background: var(--amber-soft);
 }
 .tag.err {
   color: var(--red);

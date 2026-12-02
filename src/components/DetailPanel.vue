@@ -223,6 +223,7 @@ async function needFrp(version: string) {
       <div class="actions">
         <button
           class="btn"
+          data-guide="start"
           :disabled="busy || installed || !!store.externalRun[p.id]"
           :title="store.externalRun[p.id] ? $t('由本机其它 frpc 进程运行，本程序无法停止它') : undefined"
           @click="toggle"
@@ -232,6 +233,7 @@ async function needFrp(version: string) {
         </button>
         <button
           class="btn"
+          data-guide="start"
           :disabled="busy || installed || !!store.externalRun[p.id]"
           :title="store.externalRun[p.id] ? $t('由本机其它 frpc 进程运行，本程序无法停止它') : undefined"
           @click="restart"

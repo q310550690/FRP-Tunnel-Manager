@@ -161,6 +161,8 @@ export const useAppStore = defineStore("app", () => {
   const filter = ref<FilterKey>("all");
   const query = ref("");
   const theme = ref<ThemeMode>("system");
+  /** 界面整体缩放（webview zoom），持久化到配置 */
+  const uiScale = ref(1);
   const logAutoScroll = ref(true);
   const server = ref<ServerConfig>({
     addr: "",
@@ -228,6 +230,8 @@ export const useAppStore = defineStore("app", () => {
     frpsPanel: FrpsPanel;
     /** 窗口尺寸与位置 */
     windowState: WindowState | null;
+    /** 界面整体缩放比例（1 = 100%） */
+    uiScale: number;
   }
 
   /** 是否已经完成（或跳过）新手引导 */
@@ -240,7 +244,7 @@ export const useAppStore = defineStore("app", () => {
 
   function snapshot(): PersistShape {
     return {
-      version: 5,
+      version: 6,
       projects: projects.value,
       selectedId: selectedId.value,
       server: server.value,
@@ -255,6 +259,7 @@ export const useAppStore = defineStore("app", () => {
       notify: notify.value,
       frpsPanel: frpsPanel.value,
       windowState: windowState.value,
+      uiScale: uiScale.value,
     };
   }
 
@@ -317,6 +322,7 @@ export const useAppStore = defineStore("app", () => {
   let pollTimer: ReturnType<typeof setInterval> | undefined;
   let eventsBound = false;
   let persisting = false;
+  let persistingAt = 0;
 
   const nowText = () => new Date().toLocaleTimeString("zh-CN", { hour12: false });
 
@@ -500,6 +506,9 @@ export const useAppStore = defineStore("app", () => {
             };
           }
         }
+        if (typeof data.uiScale === "number") {
+          uiScale.value = normalizeScale(data.uiScale);
+        }
         if (data.pendingUpdate) {
           const u = data.pendingUpdate as Partial<PendingUpdate>;
           if (
@@ -551,11 +560,21 @@ export const useAppStore = defineStore("app", () => {
   let persistTimer: ReturnType<typeof setTimeout> | undefined;
   /** 防抖写盘，任何项目/设置变动都会落盘 */
   function persist() {
-    if (MOCK || !inTauri() || persisting) return;
+    if (MOCK || !inTauri()) return;
+    // 上一次写盘超过 3 秒仍未回调时视为卡住，允许新的写入，避免永久停止保存
+    if (persisting && Date.now() - persistingAt < 3000) return;
     if (persistTimer) clearTimeout(persistTimer);
     persistTimer = setTimeout(() => {
+      let json = "";
+      try {
+        json = JSON.stringify(snapshot());
+      } catch (e) {
+        console.warn("保存本地数据失败：", e);
+        return;
+      }
       persisting = true;
-      void invoke<string>("write_store", { json: JSON.stringify(snapshot()) })
+      persistingAt = Date.now();
+      void invoke<string>("write_store", { json })
         .catch((e) => console.warn("保存本地数据失败：", e))
         .finally(() => {
           persisting = false;
@@ -564,7 +583,7 @@ export const useAppStore = defineStore("app", () => {
   }
 
   watch(
-    [projects, server, globalTransport, network, paths, defaultVersion, theme, onboarded, pendingUpdate, locale],
+    [projects, server, globalTransport, network, paths, defaultVersion, theme, onboarded, pendingUpdate, locale, uiScale],
     persist,
     { deep: true },
   );
@@ -820,6 +839,19 @@ export const useAppStore = defineStore("app", () => {
 
   function setTheme(mode: ThemeMode) {
     theme.value = mode;
+  }
+
+  /** 界面缩放：只接受 100%–150%、5% 一档（1.00/1.05/…/1.50） */
+  function normalizeScale(raw: unknown): number {
+    const n = Number(raw);
+    if (!Number.isFinite(n)) return 1;
+    const clamped = Math.min(1.5, Math.max(1, n));
+    return Math.round(clamped * 20) / 20;
+  }
+
+  function setUiScale(scale: number) {
+    uiScale.value = normalizeScale(scale);
+    persist();
   }
 
   function updateServer(next: ServerConfig) {
@@ -2466,6 +2498,8 @@ export const useAppStore = defineStore("app", () => {
     releaseError,
     fetchReleases,
     theme,
+    projectTomlText,
+    uiScale,
     logAutoScroll,
     select,
     setFilter,
@@ -2473,6 +2507,7 @@ export const useAppStore = defineStore("app", () => {
     cycleTheme,
     toggleLogAutoScroll,
     setTheme,
+    setUiScale,
     updateServer,
     updateNetwork,
     updatePaths,

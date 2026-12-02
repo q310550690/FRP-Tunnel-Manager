@@ -369,12 +369,21 @@ pub fn verify_service(out_path: &str) {
     write_report(out_path, ok, &name, &steps);
 }
 
-/// 读取 store.json 里记住的窗口尺寸/位置并应用（物理像素）。
+/// 读取 store.json 里记住的窗口尺寸/位置/界面缩放并应用（物理像素）。
 /// 读不到或数值无效时保持 tauri.conf.json 里的默认尺寸，由系统居中。
+/// 界面缩放在显示窗口之前就设好，避免启动时先按 100% 画一帧再跳变。
 fn apply_saved_window(win: &tauri::WebviewWindow) {
     let Ok(dir) = paths::config_dir() else { return };
     let Ok(text) = std::fs::read_to_string(dir.join("store.json")) else { return };
     let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return };
+
+    let scale = v
+        .get("uiScale")
+        .and_then(|x| x.as_f64())
+        .filter(|s| (1.0..=1.5).contains(s))
+        .unwrap_or(1.0);
+    let _ = win.set_zoom(scale);
+
     let Some(ws) = v.get("windowState").filter(|x| !x.is_null()) else { return };
     let num = |k: &str| ws.get(k).and_then(|x| x.as_f64()).unwrap_or(0.0);
     let (x, y, w, h) = (num("x"), num("y"), num("w"), num("h"));
@@ -393,14 +402,20 @@ fn apply_saved_window(win: &tauri::WebviewWindow) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let app = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+    // 单实例只在发行版启用：开发版要和已安装的版本同时跑，否则调试时会被直接唤醒退出。
+    #[allow(unused_mut)]
+    let mut builder = tauri::Builder::default();
+    #[cfg(not(debug_assertions))]
+    {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.unminimize();
                 let _ = win.show();
                 let _ = win.set_focus();
             }
-        }))
+        }));
+    }
+    let app = builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())

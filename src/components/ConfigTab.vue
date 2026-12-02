@@ -479,6 +479,13 @@ watch(project, () => {
               <span class="mono">{{ project.version || $t("未指定") }}</span>
               <span class="hint">{{ $t("外部项目由其它 frpc 进程运行，版本跟随它自己的配置") }}</span>
             </template>
+            <template v-else-if="store.versions.length === 0">
+              <button class="btn accent sm" @click="store.openSettings('frp')">
+                <AppIcon name="download" :size="11" />
+                {{ $t("去安装 FRP") }}
+              </button>
+              <span class="hint">{{ $t("还没有安装 frp 客户端，先去设置里安装一个版本。") }}</span>
+            </template>
             <template v-else>
               <el-select
                 v-model="form.version"

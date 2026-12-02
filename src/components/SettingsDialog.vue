@@ -9,9 +9,17 @@ import { LOCALES, locale, t } from "@/i18n";
 import AppIcon from "./AppIcon.vue";
 
 const props = defineProps<{ modelValue: boolean; focus?: SettingsFocus }>();
+const SCALES = Array.from({ length: 11 }, (_, i) => {
+  const value = 1 + i * 0.05;
+  return { label: `${Math.round(value * 100)}%`, value };
+});
 const emit = defineEmits<{ (e: "update:modelValue", v: boolean): void }>();
 
 const store = useAppStore();
+const scaleValue = computed({
+  get: () => store.uiScale,
+  set: (v: number) => store.setUiScale(v),
+});
 const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 const frpSection = ref<HTMLElement | null>(null);
 const serverSection = ref<HTMLElement | null>(null);
@@ -841,6 +849,22 @@ async function importConfig() {
           </div>
         </div>
 
+        <!-- 界面缩放 -->
+        <div class="section">
+          <div class="section-head"><span class="label">{{ $t("界面缩放") }}</span></div>
+          <div class="rows">
+            <div class="row">
+              <label>{{ $t("整体缩放") }}</label>
+              <div class="ctl">
+                <el-select v-model="scaleValue" class="scale-select">
+                  <el-option v-for="opt in SCALES" :key="opt.value" :label="opt.label" :value="opt.value" />
+                </el-select>
+                <span class="hint">{{ $t("按比例放大整个界面，适合高分屏或觉得字体偏小时使用。") }}</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
         <!-- 帮助 -->
         <div class="section">
           <div class="section-head"><span class="label">{{ $t("帮助") }}</span></div>
@@ -1125,5 +1149,7 @@ async function importConfig() {
   align-items: center;
   gap: var(--sp-1);
 }
+
+.scale-select { width: 120px; }
 
 </style>

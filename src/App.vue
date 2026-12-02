@@ -24,6 +24,22 @@ function applyTheme() {
 }
 
 watch(() => store.theme, applyTheme, { immediate: true });
+
+/* ─────────────── 界面整体缩放 ───────────────
+   用 webview 的原生 zoom，连固定定位的弹窗与滚动条一起缩放。 */
+async function applyZoom() {
+  if (!inTauriZoom) return;
+  try {
+    const { getCurrentWebview } = await import("@tauri-apps/api/webview");
+    await getCurrentWebview().setZoom(store.uiScale);
+  } catch (e) {
+    console.warn("设置界面缩放失败：", e);
+  }
+}
+const inTauriZoom = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+// 启动时不等 immediate：Rust 在显示窗口前已按 store.json 应用过缩放，
+// 这里等 store 读完再设一次同值，避免先闪一帧 100% 再跳变。
+watch(() => store.uiScale, applyZoom);
 /* ─────────────── 窗口尺寸 / 位置记忆 ───────────────
    只记住普通状态下的位置与大小；最大化时保留上一次普通尺寸，还原后窗口不会跳成全屏大小。 */
 const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -113,7 +129,8 @@ onMounted(() => {
       .catch(() => undefined);
   }, 1500);
   // 读取上次保存的项目与设置（<exe>/config/store.json）
-  void store.load().then(() => {
+  void store.load().then(async () => {
+    await applyZoom();
     void store.fetchReleases();
     store.startPolling();
     void initWindowState();
@@ -141,12 +158,7 @@ function refresh() {
         <DetailPanel @new-project="showNew = true" @open-guide="store.openGuide()" />
       </div>
       <StatusBar />
-      <OnboardingGuide
-        v-if="store.guideOpen"
-        @close="store.dismissGuide()"
-        @open-settings="(focus) => store.openSettings(focus)"
-        @new-project="showNew = true"
-      />
+      <OnboardingGuide v-if="store.guideOpen" @close="store.dismissGuide()" />
       <NewProjectDialog v-model="showNew" />
       <SettingsDialog v-model="store.settingsOpen" :focus="store.settingsFocus" />
       <TomlScanDialog />

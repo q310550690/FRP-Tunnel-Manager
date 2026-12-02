@@ -34,3 +34,7 @@ docs/
 
 # rust build output
 src-tauri/target
+
+# dev-only webview profile / logs
+.devwebview*/
+.devlog.txt

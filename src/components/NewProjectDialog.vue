@@ -1,25 +1,47 @@
 <script setup lang="ts">
-import { ref } from "vue";
-import { TEMPLATES } from "@/types";
+import { computed, ref } from "vue";
+import { TEMPLATES, type Project, type Template } from "@/types";
 import { ElMessage } from "element-plus";
 import { PROJECT_COLORS, TEMPLATE_ICONS } from "@/icons";
 import AppIcon from "./AppIcon.vue";
 import { useAppStore } from "@/stores/app";
 import { t as translate } from "@/i18n";
 import { templateName, templateSummary } from "@/i18n/labels";
+import { buildToml } from "@/utils/toml";
 
 const props = defineProps<{ modelValue: boolean }>();
 const emit = defineEmits<{ (e: "update:modelValue", v: boolean): void }>();
 const store = useAppStore();
+/** 模板网格里高亮的模板 */
 const picked = ref<string | null>(null);
+/** 二级页（填写表单）还是模板网格 */
+const page = ref<"grid" | "form">("grid");
+/** 未落库的项目草稿：点「完成」才真正创建 */
+const draft = ref<Project | null>(null);
 const importing = ref(false);
+const PROXY_TYPES = ["tcp", "udp", "http", "https", "stcp", "xtcp", "sudp"];
+
+/** 只取生成的 [[proxies]] 片段，供用户在弹窗里核对 */
+const proxyToml = computed(() => {
+  const d = draft.value;
+  if (!d) return "";
+  const text = buildToml(d, store.server, store.globalTransport);
+  const i = text.indexOf("[[proxies]]");
+  return (i >= 0 ? text.slice(i) : text).trim();
+});
+
 
 const idx: Record<string, number> = {};
 TEMPLATES.forEach((t, i) => (idx[t.key] = i));
 
+function reset() {
+  picked.value = null;
+  page.value = "grid";
+  draft.value = null;
+}
+
 function close() {
   emit("update:modelValue", false);
-  picked.value = null;
 }
 
 function scanLocal() {
@@ -27,33 +49,43 @@ function scanLocal() {
   store.openTomlScan();
 }
 
-function create() {
-  if (!picked.value) return;
-  const t = TEMPLATES.find((x) => x.key === picked.value);
-  if (!t) return;
-  const id = `${t.key}-${Date.now().toString(36)}`;
+/** 点模板：直接滑到二级页，先不创建项目 */
+function pick(t: Template) {
+  picked.value = t.key;
   const seq = store.projects.length + 1;
-  store.projects.push({
-    id,
+  draft.value = {
+    id: `${t.key}-${Date.now().toString(36)}`,
     name: t.name,
     template: t.name,
     templateKey: t.key,
     icon: TEMPLATE_ICONS[t.key] ?? "file",
-    color: PROJECT_COLORS[store.projects.length % PROJECT_COLORS.length],
+    color: PROJECT_COLORS[idx[t.key] % PROJECT_COLORS.length],
     proxy: { name: `${t.key}-${seq}`, ...JSON.parse(JSON.stringify(t.defaults)) },
     serviceName: `FRP Tunnel · ${templateName(t.key, t.name)}`,
     version: store.defaultVersion || store.versions[0] || "",
     state: "stopped",
     updatedAt: "刚刚",
-  });
+  } as Project;
+  page.value = "form";
+}
+
+/** 返回模板网格，重新选一个模板 */
+function back() {
+  page.value = "grid";
+  draft.value = null;
+}
+
+/** 完成：这时才真正创建项目 */
+function finish() {
+  const d = draft.value;
+  if (!d) return;
+  const id = d.id;
+  store.projects.push({ ...d, proxy: { ...d.proxy } });
   store.select(id);
   store.markOnboarded();
-  ElMessage({
-    message: translate("已创建「{name}」，可在配置页调整专属字段", { name: templateName(t.key, t.name) }),
-    type: "success",
-    duration: 2200,
-  });
+  const name = d.name;
   close();
+  ElMessage({ message: translate("已创建「{name}」", { name }), type: "success", duration: 2000 });
 }
 
 /** 选择已有的 frpc.toml，按其中的代理创建项目；源文件不改动 */
@@ -111,15 +143,24 @@ async function importProject() {
     :model-value="props.modelValue"
     width="760px"
     :show-close="false"
+    :close-on-click-modal="false"
+    :close-on-press-escape="false"
     align-center
     class="np-dialog"
     @update:model-value="emit('update:modelValue', $event)"
+    @closed="reset"
   >
     <template #header>
       <div class="dlg-head">
         <div class="head-text">
           <div class="dlg-title">{{ $t("新建项目") }}</div>
-          <div class="dlg-sub">{{ $t("选一个模板，字段和默认端口已经替你填好，之后随时可改。") }}</div>
+          <div class="dlg-sub">
+            {{
+              page === "form"
+                ? $t("填好本机服务地址和端口，点「创建项目」创建项目。")
+                : $t("选一个模板，字段和默认端口已经替你填好，之后随时可改。")
+            }}
+          </div>
         </div>
         <button class="btn icon" @click="close">
           <AppIcon name="close" :size="13" />
@@ -132,31 +173,73 @@ async function importProject() {
       <span>{{ $t("还没有安装 FRP 客户端。项目可以先创建，稍后到「设置 → FRP 版本」安装一个，再回来安装服务。") }}</span>
     </div>
 
-    <div class="tpl-grid">
-      <button
-        v-for="t in TEMPLATES"
-        :key="t.key"
-        class="tpl"
-        :class="{ on: picked === t.key }"
-        :style="{ '--tc': PROJECT_COLORS[idx[t.key] % PROJECT_COLORS.length] }"
-        @click="picked = t.key"
-      >
-        <div class="tpl-top">
-          <span class="tpl-ico"><AppIcon :name="TEMPLATE_ICONS[t.key]" :size="16" /></span>
-          <span class="tpl-name">{{ templateName(t.key, t.name) }}</span>
-          <span class="tag">{{ t.type }}</span>
+    <div class="np-stage" :class="{ form: page === 'form' }">
+      <div class="np-track">
+        <div class="np-pane">
+          <div class="tpl-grid">
+            <button
+              v-for="t in TEMPLATES"
+              :key="t.key"
+              class="tpl"
+              :class="{ on: picked === t.key }"
+              :style="{ '--tc': PROJECT_COLORS[idx[t.key] % PROJECT_COLORS.length] }"
+              @click="pick(t)"
+            >
+              <div class="tpl-top">
+                <span class="tpl-ico"><AppIcon :name="TEMPLATE_ICONS[t.key]" :size="16" /></span>
+                <span class="tpl-name">{{ templateName(t.key, t.name) }}</span>
+                <span class="tag">{{ t.type }}</span>
+              </div>
+              <div class="tpl-desc">{{ templateSummary(t) }}</div>
+              <div class="tpl-def mono">
+                127.0.0.1:{{ t.defaults.localPort }}
+                <template v-if="t.defaults.remotePort"> → {{ t.defaults.remotePort }}</template>
+                <template v-else-if="t.defaults.customDomain"> → {{ t.defaults.customDomain }}</template>
+              </div>
+            </button>
+          </div>
         </div>
-        <div class="tpl-desc">{{ templateSummary(t) }}</div>
-        <div class="tpl-def mono">
-          127.0.0.1:{{ t.defaults.localPort }}
-          <template v-if="t.defaults.remotePort"> → {{ t.defaults.remotePort }}</template>
-          <template v-else-if="t.defaults.customDomain"> → {{ t.defaults.customDomain }}</template>
+
+        <div class="np-pane">
+          <div v-if="draft" class="cfg-step">
+            <div class="cfg-grid">
+              <div class="f">
+                <label>{{ $t("代理名") }}</label>
+                <el-input v-model="draft.proxy.name" />
+              </div>
+              <div class="f">
+                <label>{{ $t("代理类型") }}</label>
+                <el-select v-model="draft.proxy.type">
+                  <el-option v-for="k in PROXY_TYPES" :key="k" :label="k.toUpperCase()" :value="k" />
+                </el-select>
+              </div>
+              <div class="f">
+                <label>{{ $t("本地地址") }}</label>
+                <el-input v-model="draft.proxy.localIP" />
+              </div>
+              <div class="f">
+                <label>{{ $t("本地端口") }}</label>
+                <el-input-number v-model="draft.proxy.localPort" :min="1" :max="65535" :controls="false" />
+              </div>
+            </div>
+            <div class="toml-step">
+              <div class="ts-head">{{ $t("生成的转发配置") }}</div>
+              <pre class="mono">{{ proxyToml }}</pre>
+            </div>
+          </div>
         </div>
-      </button>
+      </div>
     </div>
 
     <template #footer>
-      <div class="dlg-foot">
+      <div v-if="page === 'form'" class="dlg-foot">
+        <span class="hint">{{ $t("随时可以在项目配置页继续调整这些字段。") }}</span>
+        <div class="btns">
+          <button class="btn" @click="back">{{ $t("返回") }}</button>
+          <button class="btn accent" @click="finish">{{ $t("创建项目") }}</button>
+        </div>
+      </div>
+      <div v-else class="dlg-foot">
         <span class="hint">{{ picked ? $t("已选择模板") : $t("请选择一个模板") }}</span>
         <div class="btns">
           <button class="btn" @click="close">{{ $t("取消") }}</button>
@@ -166,7 +249,6 @@ async function importProject() {
           <button class="btn" :disabled="importing" @click="importProject">
             <AppIcon name="up" :size="12" />{{ importing ? $t("导入中…") : $t("导入项目") }}
           </button>
-          <button class="btn accent" :disabled="!picked" @click="create">{{ $t("创建项目") }}</button>
         </div>
       </div>
     </template>
@@ -208,6 +290,27 @@ async function importProject() {
 }
 .np-note :deep(.app-icon) {
   margin-top: 1px;
+}
+
+.np-stage {
+  overflow: hidden;
+}
+.np-track {
+  display: flex;
+  width: 200%;
+  transform: translateX(0);
+  transition: transform 0.24s cubic-bezier(0.22, 0.61, 0.36, 1);
+}
+.np-track {
+  transform: translateX(0);
+}
+.np-stage.form .np-track {
+  transform: translateX(-50%);
+}
+.np-pane {
+  width: 50%;
+  flex: none;
+  min-width: 0;
 }
 
 .tpl-grid {
@@ -286,5 +389,49 @@ async function importProject() {
 .btns {
   display: flex;
   gap: var(--sp-1);
+}
+
+.cfg-step {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+.cfg-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--sp-2) var(--sp-2);
+}
+.cfg-grid .f {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.cfg-grid label {
+  font-size: var(--fs-2);
+  color: var(--text-faint);
+}
+.cfg-grid :deep(.el-input-number) {
+  width: 100%;
+}
+.toml-step {
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--bg-raised);
+  overflow: hidden;
+}
+.ts-head {
+  padding: 6px var(--sp-2);
+  font-size: var(--fs-2);
+  color: var(--text-faint);
+  border-bottom: 1px solid var(--line);
+}
+.toml-step pre {
+  margin: 0;
+  padding: var(--sp-2);
+  max-height: 150px;
+  overflow: auto;
+  font-size: var(--fs-2);
+  line-height: 1.6;
+  color: var(--text-dim);
 }
 </style>

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { PhysicalPosition } from "@tauri-apps/api/dpi";
 import { useAppStore } from "@/stores/app";
 import type { IconName } from "@/icons";
 import AppIcon from "./AppIcon.vue";
@@ -9,6 +10,15 @@ import { t as translate } from "@/i18n";
 
 const store = useAppStore();
 const emit = defineEmits<{ (e: "refresh"): void; (e: "open-settings"): void }>();
+
+const rackEl = ref<HTMLElement | null>(null);
+/* 灯带窄到放不下时，用滚轮横向滚动（不显示滚动条，避免占高度） */
+function onRackWheel(e: WheelEvent) {
+  const el = rackEl.value;
+  if (!el) return;
+  const d = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+  el.scrollLeft += d;
+}
 
 const themeIcon = computed<IconName>(() =>
   store.theme === "dark" ? "moon" : store.theme === "light" ? "sun" : "system"
@@ -46,40 +56,104 @@ function openProject(id: string) {
   if (store.filter !== "all") store.filter = "all";
   store.select(id);
 }
-/** 顶栏任意空白处按住左键都能拖动窗口；按钮/输入等交互元素不触发 */
-let dragging = false;
-async function onTopbarMouseDown(e: MouseEvent) {
-  if (e.button !== 0 || !win) return;
-  const t = e.target as HTMLElement | null;
-  if (!t || t.closest("button, a, input, textarea, select, [data-no-drag]")) return;
-  // 双击交给窗口自带的「最大化/还原」，不在这里拖
-  if (e.detail > 1) return;
-  e.preventDefault();
-  if (dragging) return;
-  dragging = true;
-  try {
-    // Windows 上窗口未激活/刚激活时，第一次 startDragging 会被忽略（表现为「有时候拖不动」）。
-    // 注意 isFocused() 有时会滞后于真实的 OS 激活状态，所以再用 document.hasFocus() 兜一层：
-    // 只要页面本身没拿到焦点，就先激活窗口、等激活消息落地，再发起拖动。
-    const focused = await win.isFocused().catch(() => false);
-    if (!focused || !document.hasFocus()) {
-      await win.setFocus().catch(() => undefined);
-      await new Promise((resolve) => window.setTimeout(resolve, 90));
-    }
-    try {
-      await win.startDragging();
-    } catch (err) {
-      console.warn("窗口拖动失败，重试：", err);
-      await win.setFocus().catch(() => undefined);
-      await new Promise((resolve) => window.setTimeout(resolve, 60));
-      await win.startDragging();
-    }
-  } catch (err) {
-    console.warn("窗口拖动失败：", err);
-  } finally {
-    dragging = false;
-  }
+/**
+ * 顶栏拖动窗口。
+ *
+ * 过去依赖 Tauri 的 startDragging（内部向系统投递 WM_NCLBUTTONDOWN）。在 WebView2 +
+ * 无边框窗口下，这条消息有时根本进不了系统的移动循环：IPC 返回成功，窗口却纹丝不动，
+ * 而且之后所有拖动都失效。所以这里改成「两条路」：
+ *   1) 仍然尝试一次系统拖动，成功时由系统接管（跟手、支持边缘吸附）；
+ *   2) 140ms 内窗口没有跟着动，就切到手动模式，自己按鼠标位移 setPosition 移动窗口。
+ * 手动模式不依赖 startDragging 的返回值，也就不会再出现「失败一次后彻底拖不动」。
+ */
+type DragState = {
+  /** 按下时的屏幕坐标（CSS px） */
+  sx: number;
+  sy: number;
+  /** 按下时的窗口左上角（物理 px） */
+  x0: number;
+  y0: number;
+  /** 物理 px / CSS px */
+  scale: number;
+  lastX: number;
+  lastY: number;
+  ready: boolean;
+};
+
+let drag: DragState | null = null;
+let rafPending = false;
+
+function isInteractive(target: EventTarget | null) {
+  const el = target as HTMLElement | null;
+  return !!el?.closest?.("button, a, input, textarea, select, [data-no-drag]");
 }
+
+function scheduleMove() {
+  if (rafPending || !drag || !drag.ready || !win) return;
+  rafPending = true;
+  requestAnimationFrame(() => {
+    rafPending = false;
+    const d = drag;
+    if (!d || !d.ready || !win) return;
+    const dx = Math.round((d.lastX - d.sx) * d.scale);
+    const dy = Math.round((d.lastY - d.sy) * d.scale);
+    void win
+      .setPosition(new PhysicalPosition(d.x0 + dx, d.y0 + dy))
+      .catch(() => undefined);
+  });
+}
+
+function onTopbarPointerDown(e: PointerEvent) {
+  if (e.button !== 0 || !win) return;
+  if (isInteractive(e.target)) return;
+  const now: DragState = {
+    sx: e.screenX,
+    sy: e.screenY,
+    x0: 0,
+    y0: 0,
+    scale: 1,
+    lastX: e.screenX,
+    lastY: e.screenY,
+    ready: false,
+  };
+  drag = now;
+  (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
+
+  // 不再调用 startDragging：这个无边框 WebView2 窗口里它返回 ok 但系统不移动，
+  // 反而会让拖动前 140ms 没反应。直接按鼠标位移，下一帧就跟随。
+  void (async () => {
+    const pos = await win!.outerPosition().catch(() => null);
+    if (!pos || drag !== now) return;
+    now.x0 = pos.x;
+    now.y0 = pos.y;
+    // devicePixelRatio 已包含系统缩放与界面缩放（setZoom），用它换算才跟手
+    now.scale = window.devicePixelRatio || 1;
+    now.ready = true;
+    // 按下到拿到位置之间已经移动的部分，立即补上
+    scheduleMove();
+  })();
+}
+
+function onTopbarPointerMove(e: PointerEvent) {
+  if (!drag) return;
+  drag.lastX = e.screenX;
+  drag.lastY = e.screenY;
+  scheduleMove();
+}
+
+function endTopbarDrag(e: PointerEvent) {
+  if (!drag) return;
+  drag = null;
+  rafPending = false;
+  (e.currentTarget as HTMLElement).releasePointerCapture?.(e.pointerId);
+}
+
+/** 双击顶栏空白处切换最大化/还原 */
+function onTopbarDblClick(e: MouseEvent) {
+  if (isInteractive(e.target)) return;
+  toggleMaximize();
+}
+
 let unlisten: (() => void) | undefined;
 onMounted(async () => {
   if (!win) return;
@@ -92,7 +166,14 @@ onUnmounted(() => unlisten?.());
 </script>
 
 <template>
-  <header class="topbar" @mousedown="onTopbarMouseDown">
+  <header
+    class="topbar"
+    @pointerdown="onTopbarPointerDown"
+    @pointermove="onTopbarPointerMove"
+    @pointerup="endTopbarDrag"
+    @pointercancel="endTopbarDrag"
+    @dblclick="onTopbarDblClick"
+  >
     <div class="brand">
       <div class="mark" aria-hidden="true">
         <svg viewBox="0 0 24 24" width="22" height="22" fill="none">
@@ -160,7 +241,13 @@ onUnmounted(() => unlisten?.());
       </button>
     </div>
 
-    <div v-if="store.projects.length" class="rack" :title="$t('项目状态灯带，点击定位项目')">
+    <div
+      v-if="store.projects.length"
+      ref="rackEl"
+      class="rack"
+      :title="$t('项目状态灯带，点击定位项目；滚轮可横向滚动')"
+      @wheel.prevent="onRackWheel"
+    >
       <button
         v-for="p in store.projects"
         :key="p.id"
@@ -202,7 +289,7 @@ onUnmounted(() => unlisten?.());
     <button class="btn icon" :title="$t('主题：{name}', { name: themeLabel })" @click="store.cycleTheme()">
       <AppIcon :name="themeIcon" :size="14" />
     </button>
-    <button class="btn icon" :title="$t('设置')" @click="emit('open-settings')">
+    <button class="btn icon" data-guide="settings" :title="$t('设置')" @click="emit('open-settings')">
       <AppIcon name="settings" :size="14" />
     </button>
 
@@ -279,10 +366,13 @@ onUnmounted(() => unlisten?.());
   align-items: center;
   gap: var(--sp-1);
   margin-left: var(--sp-1);
+  flex: none;
 }
 .chip {
   display: flex;
   align-items: center;
+  flex: none;
+  white-space: nowrap;
   gap: var(--sp-1);
   height: 26px;
   padding: 0 var(--sp-1);
@@ -319,9 +409,21 @@ onUnmounted(() => unlisten?.());
   margin-left: var(--sp-1);
   border-left: 1px solid var(--line);
   border-right: 1px solid var(--line);
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  /* 不显示原生滚动条：它会占掉 4px 高度，把灯带挤得不再垂直居中，
+     也不符合「界面不要出现横向滚动条」的要求；改成滚轮横向滚动。 */
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.rack::-webkit-scrollbar {
+  display: none;
 }
 .rack-led {
   appearance: none;
+  flex: none;
   width: 10px;
   height: 20px;
   display: grid;
@@ -370,6 +472,7 @@ onUnmounted(() => unlisten?.());
 .server {
   display: flex;
   align-items: center;
+  flex: none;
   gap: var(--sp-1);
   height: 26px;
   padding: 0 var(--sp-2);

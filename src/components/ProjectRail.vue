@@ -312,7 +312,7 @@ onBeforeUnmount(() => {
       <button class="btn icon" :title="$t('导入项目')" @click="importProject">
         <AppIcon name="file" :size="15" />
       </button>
-      <button class="btn icon solid" :title="$t('新建项目')" @click="emit('new-project')">
+      <button class="btn icon solid" data-guide="new-project" :title="$t('新建项目')" @click="emit('new-project')">
         <AppIcon name="plus" :size="16" />
       </button>
     </div>
@@ -356,7 +356,7 @@ onBeforeUnmount(() => {
             <AppIcon name="plus" :size="11" />
             {{ $t("新建项目") }}
           </button>
-          <button class="btn sm" :title="$t('扫描本机已有 frpc.toml 并导入为项目')" @click="store.openTomlScan()">
+          <button class="btn sm" data-guide="scan" :title="$t('扫描本机已有 frpc.toml 并导入为项目')" @click="store.openTomlScan()">
             <AppIcon name="search" :size="11" />
             {{ $t("扫描 TOML") }}
           </button>

@@ -27,12 +27,14 @@ Puts the [frp](https://github.com/fatedier/frp) client behind a graphical interf
 
 - Each tunnel is a standalone project with its own `frpc.toml`, run log, runtime state, and frp version.
 - The sidebar list supports search (project name, proxy name, template, server address) and status filtering, with running / stopped / error counts at the top.
+- The project light strip at the top is color-coded by status; with many projects only the strip itself scrolls horizontally (mouse wheel), so the title, statistics, and server information are never squeezed.
 - Right-click menu: start, stop, restart, rename, duplicate project, copy connection address, open project folder, view log, export project config, delete / remove project.
 - Before starting, it checks whether the local port is in use and whether public ports or proxy names conflict between projects, and points straight at the project responsible when there is a duplicate.
 
 ### Configuration and templates
 
 - 9 templates ready to use: Remote desktop, Vite frontend, SSH, HTTP website, Database, SMB file sharing, Game multiplayer (UDP), stcp peer-to-peer, and Blank project.
+- Creating a project takes two steps: click a template and the form slides in from the left, where you fill in the proxy name / type / local address / local port and see the generated `[[proxies]]` preview live; you can go back and switch templates at any time, and the project is only really created when you click “Create project”.
 - Two config views: switch between the form and the raw `frpc.toml` at any time; raw mode validates TOML syntax before saving, and if you break it, there is a backup to fall back to.
 - Before each service start, it automatically saves a snapshot of `frpc.toml`, keeping the latest 20; any of them can be loaded with one click.
 - Fields such as custom domain, subdomain, Host header, HTTP Basic authentication, and stcp/xtcp secret are shown dynamically based on the proxy type.
@@ -65,8 +67,11 @@ Puts the [frp](https://github.com/fatedier/frp) client behind a graphical interf
 ### Interface and experience
 
 - Dark / light theme, with an option to follow the system; window size and position are remembered.
+- Title bar dragging is handled by the app itself, so the window drags reliably even at the very moment of launch; double-clicking empty space in the title bar maximizes / restores it.
 - Six interface languages: Simplified Chinese, Traditional Chinese, English, Japanese, Korean, and Spanish.
-- A three-step Getting started guide; the Settings page brings together versions, server, transport tuning, data directory, config backup, notifications, the frps panel, and appearance.
+- Interface scaling from 100%–150% in 5% steps; after a restart the window renders directly at the previous scale, with no flash before it grows.
+- A step-by-step Getting started guide with spotlight highlighting: the Settings, New project, Scan this PC, and Start buttons are each focused and explained in turn, and it can be skipped or replayed anytime from Help.
+- The Settings page brings together versions, server, transport tuning, data directory, config backup, notifications, the frps panel, and appearance.
 - RDP optimization (Windows only): one-click toggles for 12 Remote Desktop group policies, with support for restoring them to “Not configured”.
 
 ## Screenshots

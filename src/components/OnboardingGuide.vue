@@ -1,117 +1,161 @@
 <script setup lang="ts">
-import { computed } from "vue";
-import { useAppStore, type SettingsFocus } from "@/stores/app";
-import { t } from "@/i18n";
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
+import { useAppStore } from "@/stores/app";
 import AppIcon from "@/components/AppIcon.vue";
 
 const store = useAppStore();
-const emit = defineEmits<{
-  (e: "close"): void;
-  (e: "open-settings", focus: SettingsFocus): void;
-  (e: "new-project"): void;
-}>();
+const emit = defineEmits<{ (e: "close"): void }>();
 
-const serverDone = computed(() => !!store.server.addr.trim());
-const frpDone = computed(() => store.hasInstalledFrp);
-const projectDone = computed(() => store.projects.length > 0);
-const doneCount = computed(
-  () => [serverDone.value, frpDone.value, projectDone.value].filter(Boolean).length
-);
+interface GuideStep {
+  key: string;
+  sel: string;
+  title: string;
+  desc: string;
+  /** 点击「去完成」时要跳到设置里的哪个分区 */
+  settings?: "frp" | "server" | null;
+}
 
-const steps = computed(() => [
+const steps: GuideStep[] = [
   {
     key: "server",
-    title: t("配置服务器"),
-    desc: t("填上 frps 的地址和端口，所有项目默认走这台服务器。"),
-    done: serverDone.value,
-    action: t("去配置"),
-    focus: "server" as SettingsFocus,
+    sel: '[data-guide="settings"]',
+    title: "先打开设置",
+    desc: "在设置里填上 frps 的地址和端口，安装一个 frpc 版本。这两样就绪后项目才能启动。",
+    settings: "frp",
   },
   {
-    key: "frp",
-    title: t("安装 FRP 客户端"),
-    desc: t("从 GitHub 下载 frpc 到程序目录，或导入本机已有的 frpc，便携存放，不写系统目录。"),
-    done: frpDone.value,
-    action: t("去安装"),
-    focus: "frp" as SettingsFocus,
+    key: "new",
+    sel: '[data-guide="new-project"]',
+    title: "新建一个项目",
+    desc: "选一个模板（RDP、SSH、HTTP……），填好本地端口，保存后会生成对应的 frpc.toml。",
   },
   {
-    key: "project",
-    title: t("新建一个项目"),
-    desc: t("选择模板、填好本地端口，启动后就能从公网访问。"),
-    done: projectDone.value,
-    action: t("新建项目"),
-    focus: null,
+    key: "scan",
+    sel: '[data-guide="scan"]',
+    title: "本机已有配置？一键导入",
+    desc: "如果这台机器上已经有 frpc.toml，点「扫描 TOML」就能把它导入成项目，不用重新填。",
   },
-]);
+  {
+    key: "start",
+    sel: '[data-guide="start"]',
+    title: "启动，然后看日志",
+    desc: "点「启动」拉起 frpc；下方运行日志会显示连接结果，异常时还可以点「诊断」逐项检查。",
+  },
+];
 
-function act(step: (typeof steps.value)[number]) {
-  if (step.key === "project") emit("new-project");
-  else emit("open-settings", step.focus);
+const idx = ref(0);
+const step = computed(() => steps[Math.min(idx.value, steps.length - 1)]!);
+const rect = ref<{ x: number; y: number; w: number; h: number } | null>(null);
+const card = reactive({ left: 0, top: 0, centered: true });
+
+const CARD_W = 372;
+const CARD_H = 214;
+
+function placeCard(r: DOMRect) {
+  const top = r.bottom + 14 + CARD_H > window.innerHeight
+    ? Math.max(16, r.top - CARD_H - 14)
+    : r.bottom + 14;
+  const left = Math.min(
+    Math.max(16, r.left + r.width / 2 - CARD_W / 2),
+    Math.max(16, window.innerWidth - CARD_W - 16),
+  );
+  card.top = top;
+  card.left = left;
+  card.centered = false;
 }
 
-function scanToml() {
-  store.openTomlScan();
+function measure() {
+  const el = document.querySelector(step.value.sel) as HTMLElement | null;
+  const r = el?.getBoundingClientRect();
+  if (!el || !r || r.width < 2 || r.height < 2) {
+    rect.value = null;
+    card.centered = true;
+    return;
+  }
+  rect.value = { x: r.left - 6, y: r.top - 6, w: r.width + 12, h: r.height + 12 };
+  placeCard(r);
 }
 
+let timer: number | undefined;
+function schedule() {
+  void nextTick(measure);
+}
+
+watch(idx, schedule);
+onMounted(() => {
+  // 从设置里重新查看引导时，先把设置收起来，避免两层弹窗叠在一起
+  store.closeSettings();
+  schedule();
+  window.addEventListener("resize", measure);
+  // 目标可能在动画/布局后移动，低频跟随即可
+  timer = window.setInterval(measure, 300);
+});
+onBeforeUnmount(() => {
+  window.removeEventListener("resize", measure);
+  if (timer) window.clearInterval(timer);
+});
+
+function prev() {
+  if (idx.value > 0) idx.value -= 1;
+}
+function next() {
+  if (idx.value < steps.length - 1) idx.value += 1;
+  else finish();
+}
 function finish() {
   store.dismissGuide();
   emit("close");
+}
+function act() {
+  const s = step.value;
+  if (s.settings) {
+    finish();
+    store.openSettings(s.settings);
+    return;
+  }
+  next();
 }
 </script>
 
 <template>
   <div class="guide" role="dialog" aria-modal="true" aria-labelledby="guide-title">
-    <div class="guide-card">
-      <header class="guide-head">
-        <div class="mark" aria-hidden="true">
-          <AppIcon name="bolt" :size="20" />
-        </div>
-        <div class="head-text">
-          <span class="eyebrow mono">GETTING STARTED</span>
-          <h1 id="guide-title">{{ $t("三步把隧道跑起来") }}</h1>
-          <p>{{ $t("FRP Tunnel Manager 把 frpc、配置和日志都放在程序目录里，随拷随用。") }}</p>
-        </div>
-        <div class="progress mono" :title="$t('已完成 {count} / 3', { count: doneCount })">
-          <strong>{{ doneCount }}</strong><span>/ 3</span>
-        </div>
-      </header>
+    <div
+      v-if="rect"
+      class="spot"
+      :style="{ left: rect.x + 'px', top: rect.y + 'px', width: rect.w + 'px', height: rect.h + 'px' }"
+    />
+    <div v-else class="dim" />
 
-      <ol class="steps">
-        <li v-for="(step, i) in steps" :key="step.key" class="step" :class="{ done: step.done }">
-          <span class="idx mono">
-            <AppIcon v-if="step.done" name="ok" :size="13" />
-            <template v-else>0{{ i + 1 }}</template>
-          </span>
-          <div class="step-body">
-            <div class="step-title">
-              {{ step.title }}
-              <span v-if="step.done" class="tag on">{{ $t("已完成") }}</span>
-            </div>
-            <p>{{ step.desc }}</p>
-          </div>
-          <button class="btn" :class="{ accent: !step.done }" @click="act(step)">
-            {{ step.done ? (step.key === "project" ? $t("再建一个") : $t("重新设置")) : step.action }}
+    <div
+      class="card"
+      :class="{ centered: card.centered }"
+      :style="card.centered ? undefined : { left: card.left + 'px', top: card.top + 'px' }"
+    >
+      <div class="card-head">
+        <span class="eyebrow mono">{{ $t("新手引导") }}</span>
+        <span class="stepno mono">{{ idx + 1 }} / {{ steps.length }}</span>
+      </div>
+      <h2 id="guide-title">{{ $t(step.title) }}</h2>
+      <p>{{ $t(step.desc) }}</p>
+      <p v-if="!rect" class="missing hint">{{ $t("这一步的按钮当前不在界面上，可以跳过这一步。") }}</p>
+
+      <div class="card-foot">
+        <div class="dots">
+          <span v-for="(s, i) in steps" :key="s.key" class="dot" :class="{ on: i === idx }" />
+        </div>
+        <div class="acts">
+          <button v-if="idx > 0" class="btn" @click="prev">{{ $t("上一步") }}</button>
+          <button class="btn" @click="finish">{{ $t("跳过") }}</button>
+          <button v-if="step.settings" class="btn" @click="act">
+            {{ $t("去完成") }}
             <AppIcon name="chevron" :size="11" />
           </button>
-        </li>
-      </ol>
-
-      <footer class="guide-foot">
-        <span class="hint">
-          {{ $t("这些设置以后都能在右上角") }}
-          <AppIcon name="settings" :size="11" class="inline-ico" />
-          {{ $t("齿轮里修改") }}
-        </span>
-        <div class="foot-actions">
-          <button class="btn" :title="$t('扫描本机已有 frpc.toml 并导入为项目')" @click="scanToml">
-            <AppIcon name="search" :size="11" />
-            {{ $t("扫描本机 TOML") }}
+          <button class="btn accent" @click="next">
+            {{ idx === steps.length - 1 ? $t("开始使用") : $t("下一步") }}
+            <AppIcon name="chevron" :size="11" />
           </button>
-          <button class="btn" @click="finish">{{ $t("跳过引导") }}</button>
-          <button class="btn solid" @click="finish">{{ $t("开始使用") }}</button>
         </div>
-      </footer>
+      </div>
     </div>
   </div>
 </template>
@@ -119,183 +163,102 @@ function finish() {
 <style scoped>
 .guide {
   position: fixed;
-  left: 0;
-  right: 0;
-  top: 0;
-  bottom: 0;
-  z-index: 900;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 24px;
-  background: rgba(10, 14, 19, 0.58);
-  backdrop-filter: blur(3px);
-  animation: guide-fade 0.22s ease-out;
+  inset: 0;
+  z-index: 3000;
 }
-
-.guide-card {
-  width: min(720px, 100%);
-  max-height: 100%;
-  overflow: auto;
+.dim {
+  position: absolute;
+  inset: 0;
+  background: rgba(8, 12, 17, 0.62);
+  backdrop-filter: blur(1.5px);
+}
+.spot {
+  position: absolute;
+  border-radius: 10px;
+  border: 1.5px solid color-mix(in srgb, var(--accent) 70%, transparent);
+  box-shadow:
+    0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent),
+    0 0 0 9999px rgba(8, 12, 17, 0.62);
+  transition: left 0.18s ease, top 0.18s ease, width 0.18s ease, height 0.18s ease;
+  pointer-events: none;
+}
+.card {
+  position: absolute;
+  width: 372px;
+  padding: 16px 18px 14px;
   background: var(--bg-panel);
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-strong);
   border-radius: calc(var(--radius) + 2px);
-  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(255, 255, 255, 0.02) inset;
-  animation: guide-rise 0.26s cubic-bezier(0.2, 0.7, 0.2, 1);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.45);
+  animation: card-in 0.18s ease-out;
 }
-
-.guide-head {
-  display: flex;
-  gap: 14px;
-  align-items: flex-start;
-  padding: 20px 22px 18px;
-  border-bottom: 1px solid var(--line);
-  background:
-    radial-gradient(120% 140% at 0% 0%, color-mix(in srgb, var(--accent) 12%, transparent), transparent 55%),
-    var(--bg-panel);
+.card.centered {
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
 }
-
-.mark {
-  width: 38px;
-  height: 38px;
-  flex: none;
-  display: grid;
-  place-items: center;
-  color: var(--accent);
-  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line));
-  background: color-mix(in srgb, var(--accent) 10%, transparent);
-  border-radius: var(--radius);
-}
-
-.head-text {
-  min-width: 0;
-  flex: 1;
-}
-.eyebrow {
-  font-size: var(--fs-1);
-  letter-spacing: 0.18em;
-  color: var(--text-faint);
-}
-.head-text h1 {
-  margin: 4px 0 4px;
-  font-size: 19px;
-  font-weight: 650;
-  letter-spacing: 0.01em;
-}
-.head-text p {
-  margin: 0;
-  font-size: var(--fs-2);
-  color: var(--text-faint);
-  line-height: 1.6;
-}
-.progress {
-  flex: none;
-  display: flex;
-  align-items: baseline;
-  gap: 2px;
-  padding: 5px 9px;
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  color: var(--text-faint);
-  font-size: var(--fs-1);
-}
-.progress strong {
-  color: var(--accent);
-  font-size: var(--fs-3);
-}
-
-.steps {
-  list-style: none;
-  margin: 0;
-  padding: 10px 22px;
-}
-.step {
-  display: flex;
-  align-items: center;
-  gap: 13px;
-  padding: 13px 0;
-  border-bottom: 1px dashed color-mix(in srgb, var(--line) 70%, transparent);
-}
-.step:last-child {
-  border-bottom: 0;
-}
-.idx {
-  width: 28px;
-  height: 28px;
-  flex: none;
-  display: grid;
-  place-items: center;
-  border: 1px solid var(--line);
-  border-radius: 50%;
-  color: var(--text-faint);
-  font-size: var(--fs-1);
-}
-.step.done .idx {
-  color: var(--accent);
-  border-color: color-mix(in srgb, var(--accent) 50%, var(--line));
-  background: color-mix(in srgb, var(--accent) 12%, transparent);
-}
-.step-body {
-  flex: 1;
-  min-width: 0;
-}
-.step-title {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: var(--fs-3);
-  font-weight: 600;
-}
-.step-body p {
-  margin: 3px 0 0;
-  font-size: var(--fs-2);
-  color: var(--text-faint);
-  line-height: 1.55;
-}
-.step .btn {
-  flex: none;
-}
-
-.guide-foot {
+.card-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 14px 22px;
-  border-top: 1px solid var(--line);
-  background: color-mix(in srgb, var(--bg) 55%, var(--bg-panel));
+  margin-bottom: 6px;
 }
-.hint {
-  font-size: var(--fs-2);
+.eyebrow {
+  font-size: var(--fs-1);
+  letter-spacing: 0.16em;
+  color: var(--accent);
+}
+.stepno {
+  font-size: var(--fs-1);
   color: var(--text-faint);
-  display: inline-flex;
+}
+.card h2 {
+  margin: 0 0 6px;
+  font-size: var(--fs-4);
+  font-weight: 650;
+}
+.card p {
+  margin: 0;
+  font-size: var(--fs-3);
+  line-height: 1.65;
+  color: var(--text-dim);
+}
+.card .missing {
+  margin-top: 8px;
+  color: var(--text-faint);
+}
+.card-foot {
+  display: flex;
   align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  margin-top: 14px;
+}
+.dots {
+  display: flex;
   gap: 5px;
 }
-.inline-ico {
-  display: inline-block;
-  vertical-align: -1px;
+.dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--line-strong);
 }
-.foot-actions {
+.dot.on {
+  background: var(--accent);
+}
+.acts {
   display: flex;
-  gap: 8px;
+  gap: var(--sp-1);
 }
-
-@keyframes guide-fade {
+@keyframes card-in {
   from {
     opacity: 0;
+    transform: translateY(6px);
   }
-}
-@keyframes guide-rise {
-  from {
-    opacity: 0;
-    transform: translateY(10px) scale(0.99);
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .guide,
-  .guide-card {
-    animation: none;
+  to {
+    opacity: 1;
+    transform: none;
   }
 }
 </style>

@@ -27,12 +27,14 @@ Pon el cliente [frp](https://github.com/fatedier/frp) dentro de una interfaz gr�
 
 - Cada túnel es un proyecto independiente, con su propio `frpc.toml`, registro de ejecución, estado de ejecución y versión de frp.
 - La lista de la izquierda permite buscar (nombre del proyecto, nombre del proxy, plantilla, dirección del servidor) y filtrar por estado; en la parte superior se cuentan los proyectos en ejecución / detenidos / con error.
+- La franja de proyectos de la parte superior se colorea según el estado; cuando hay muchos proyectos, solo se desplaza horizontalmente la propia franja (con la rueda del ratón), sin comprimir el título, las estadísticas ni la información del servidor.
 - Menú contextual: iniciar, detener, reiniciar, renombrar, duplicar proyecto, copiar la dirección de conexión, abrir en el explorador de archivos, ver registros, exportar la configuración del proyecto, eliminar / quitar proyecto.
 - Antes de iniciar se comprueban automáticamente la ocupación del puerto local y los conflictos de puerto público y de nombre de proxy entre proyectos, e indica directamente qué proyecto los provoca.
 
 ### Configuración y plantillas
 
 - 9 plantillas listas para usar: escritorio remoto, frontend Vite, SSH, sitio HTTP, base de datos, recurso compartido SMB, juego en red (UDP), stcp punto a punto y proyecto en blanco.
+- Crear un proyecto en dos pasos: al elegir una plantilla, el formulario se desliza hacia la izquierda; rellena el nombre del proxy / tipo / dirección local / puerto local y previsualiza en tiempo real el `[[proxies]]` generado, puedes volver atrás para cambiar de plantilla en cualquier momento y el proyecto solo se crea al pulsar «Crear proyecto».
 - Doble vista de configuración: se alterna entre formulario y `frpc.toml` original en cualquier momento; el modo original valida la sintaxis TOML antes de guardar y, si algo se estropea, hay una copia de seguridad para revertir.
 - Antes de cada inicio del servicio se guarda automáticamente una instantánea de `frpc.toml`, se conservan las 20 más recientes y se puede cargar una versión anterior con un clic.
 - Los campos de dominio personalizado, subdominio, cabecera Host, autenticación básica HTTP, claves stcp/xtcp, etc. se muestran dinámicamente según el tipo de proxy.
@@ -64,8 +66,11 @@ Pon el cliente [frp](https://github.com/fatedier/frp) dentro de una interfaz gr�
 ### Interfaz y experiencia
 
 - Tema oscuro / claro, con opción de seguir al sistema; el tamaño y la posición de la ventana se recuerdan automáticamente.
+- El programa gestiona por sí mismo el arrastre de la barra de título, por lo que la ventana se puede arrastrar de forma estable desde el primer instante del arranque; al hacer doble clic en una zona vacía de la barra de título se maximiza o se restaura.
 - Seis idiomas de interfaz: 简体中文、繁體中文、English、日本語、한국어、Español.
-- Guía de inicio en tres pasos; la página de configuración reúne la gestión de versiones, servidores, optimización del transporte, directorio de datos, copias de seguridad de la configuración, notificaciones, panel de frps y apariencia.
+- Escala de la interfaz del 100 % al 150 % (en pasos del 5 %); al reiniciar se renderiza directamente con la última proporción, sin un parpadeo inicial antes de ampliarse.
+- Guía de inicio con resaltado paso a paso: explica uno a uno, enfocándolos, los cuatro botones clave (Configuración, Nuevo proyecto, Escanear e importar e Iniciar); se puede omitir y volver a ver en cualquier momento desde la Ayuda.
+- La página de configuración reúne la gestión de versiones, servidores, optimización del transporte, directorio de datos, copias de seguridad de la configuración, notificaciones, panel de frps y apariencia.
 - Optimización RDP (solo Windows): 12 directivas de grupo de escritorio remoto que se activan y desactivan con un clic y pueden restaurarse a «Sin configurar».
 
 ## Capturas de pantalla

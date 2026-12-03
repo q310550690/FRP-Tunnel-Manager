@@ -224,6 +224,12 @@ Function PageReinstall
     Goto compare_version
   ${EndIf}
 
+  ; FTPM: 覆盖安装不询问、不卸载旧版本，直接覆盖写入安装目录。
+  ; 本应用的 config/、projects/、versions/ 就在安装目录里，
+  ; 一旦先跑旧版卸载器，用户数据会被一并删除。
+  ; 只有从旧 MSI(WiX) 安装迁移时才继续走下面的「询问并卸载」流程。
+  Abort
+
   ; Check if there is an existing installation, if not, abort the reinstall page
   ReadRegStr $R0 SHCTX "${UNINSTKEY}" ""
   ReadRegStr $R1 SHCTX "${UNINSTKEY}" "UninstallString"
@@ -303,10 +309,6 @@ Function PageReinstall
     !endif
     ${NSD_OnClick} $R3 PageReinstallUpdateSelection
 
-; FTPM: 默认选中「不卸载旧版本，直接覆盖安装」。本应用的
-; config/projects/versions 就在安装目录里，先跑旧版卸载器有丢数据风险。
-    SendMessage $R3 ${BM_SETCHECK} ${BST_CHECKED} 0
-    ${NSD_SetFocus} $R3
     nsDialogs::Show
   ${EndIf}
 FunctionEnd
